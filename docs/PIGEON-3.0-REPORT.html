@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pigeon 3.0 — Project Report</title>
+<style>
+@page { size: A4; margin: 16mm 15mm; }
+* { box-sizing: border-box; }
+body { font-family: Helvetica, Arial, sans-serif; color: #1b2430; font-size: 10.5pt; line-height: 1.5; margin: 0; }
+h1 { font-size: 26pt; color: #1f4d2e; margin: 0 0 4pt; }
+h2 { font-size: 15pt; color: #1f4d2e; border-bottom: 1.5pt solid #9fbfa8; padding-bottom: 3pt; margin: 20pt 0 8pt; }
+h3 { font-size: 11.5pt; color: #26445f; margin: 12pt 0 4pt; }
+.sub { color: #4a5563; font-size: 11pt; margin-bottom: 2pt; }
+.meta { color: #5c6672; font-size: 9pt; margin-bottom: 14pt; }
+.cover { border: 1pt solid #b9c9bf; border-radius: 8pt; padding: 18pt 20pt; background: #f4f8f4; margin-bottom: 16pt; }
+.tag { display: inline-block; font-size: 8.5pt; font-weight: bold; color: #1f4d2e; background: #dcebdf; border-radius: 10pt; padding: 2pt 8pt; margin-bottom: 8pt; }
+p { margin: 4pt 0 7pt; }
+ul, ol { margin: 4pt 0 8pt 16pt; padding: 0; }
+li { margin-bottom: 3pt; }
+table { width: 100%; border-collapse: collapse; margin: 6pt 0 12pt; font-size: 9.2pt; }
+th { background: #e6efe8; text-align: left; padding: 5pt 6pt; border: 0.6pt solid #b9c9bf; color: #1f4d2e; }
+td { padding: 5pt 6pt; border: 0.6pt solid #c9d4cc; vertical-align: top; }
+code { font-family: Courier, monospace; font-size: 9pt; background: #eef2f4; padding: 0 2pt; }
+.box { border: 0.8pt solid #c9d4cc; border-radius: 6pt; padding: 9pt 11pt; margin: 8pt 0 12pt; background: #fafcfb; }
+.warn { border-left: 4pt solid #c08a00; background: #fff9e8; }
+.good { border-left: 4pt solid #2e7d32; background: #f2f8f2; }
+.bad { border-left: 4pt solid #b23a3a; background: #fbf1f1; }
+.small { font-size: 8.8pt; color: #55606b; }
+.pagebreak { page-break-before: always; }
+.footer { margin-top: 18pt; border-top: 0.6pt solid #c9d4cc; padding-top: 6pt; font-size: 8.5pt; color: #5c6672; }
+.flow td { text-align: center; font-weight: bold; font-size: 8.8pt; background: #f4f8f4; }
+</style>
+</head>
+<body>
+
+<div class="cover">
+  <div class="tag">ACADEMIC PROJECT REPORT</div>
+  <h1>Pigeon 3.0</h1>
+  <div class="sub">A safe web vulnerability scanner in single-file Python (standard library only)</div>
+  <div class="meta">Repository: github.com/yasinshaikh516-creator/pigeon &nbsp;|&nbsp; Version 3.0 &nbsp;|&nbsp; Review branch: pigeon-3.0-review<br>
+  Original main commit: 30746078db8f0a6130e554fde4bb3538a532789e &nbsp;|&nbsp; Merge to main: normal pull request (no force push)</div>
+</div>
+
+<h2>1. Project Overview</h2>
+<p>Pigeon is a safe web vulnerability scanner written in one Python file (<code>pigeon.py</code>). It uses only the Python standard library and needs no pip packages. Pigeon crawls a website that the user is allowed to test, runs passive checks and safe active detection checks, and writes a report in HTML, JSON, TXT, CSV, Markdown or XML. It does not run exploits, does not change target data, and does not hide its traffic with Tor or proxy chains.</p>
+<p>The project includes the scanner, an automated test suite (<code>tests/test_pigeon.py</code>), documentation (<code>README.md</code>), a learning guide (<code>index.html</code>), and this submission package (<code>docs/</code>).</p>
+
+<h2>2. Problem Statement</h2>
+<ul>
+  <li>Beginners in bug bounty and web security need a scanner that is safe by default and easy to understand.</li>
+  <li>Many tools either run intrusive attack payloads or need heavy setup and many dependencies.</li>
+  <li>Scanning an unauthorized target is a legal and ethical risk. A scanner should enforce permission and scope instead of relying only on the user's intent.</li>
+  <li>Reports often expose secrets from the scanned site or from the scan configuration.</li>
+</ul>
+
+<h2>3. Objectives</h2>
+<ul>
+  <li><b>Safe defaults:</b> no exploit or data-changing requests; non-localhost targets need explicit <code>--authorized</code>.</li>
+  <li><b>One central request gate:</b> every request and redirect hop passes URL, scope, DNS and IP checks.</li>
+  <li><b>Exact scope control:</b> url, page, folder (default), subdomain and domain scopes without widening scheme or port.</li>
+  <li><b>Useful detection:</b> 17 modules (9 passive, 8 safe active) with honest status and confidence labels.</li>
+  <li><b>Testability:</b> automated regression tests that run only against local controlled servers and mocked DNS.</li>
+  <li><b>Honest documentation:</b> real feature comparison with Wapiti 3.2.10 and a clear list of limitations.</li>
+</ul>
+
+<h2>4. Architecture and Workflow</h2>
+<table class="flow">
+  <tr><td>Crawler<br><span class="small">scope check, links, forms, optional sitemap / OpenAPI</span></td>
+      <td>&rarr;</td>
+      <td>Central gate<br><span class="small">Scanner.request / authorize_request</span></td>
+      <td>&rarr;</td>
+      <td>Modules<br><span class="small">9 passive + 8 safe active</span></td>
+      <td>&rarr;</td>
+      <td>Reports<br><span class="small">redaction + 6 formats</span></td></tr>
+</table>
+<p>All network traffic goes through <code>Scanner.request()</code>. For each hop it calls <code>authorize_request()</code>, which parses the URL, checks scope, resolves DNS, validates every resolved IP address and returns the IP to pin for the connection. Redirects are handled manually with a maximum of 5 hops, loop detection, downgrade protection and credential stripping on cross-origin hops. Crawling is sequential; <code>--concurrency</code> parallelizes checks only, with locks around shared state.</p>
+
+<h2>5. Crawling and Scope Management</h2>
+<ul>
+  <li><b>Scope modes:</b> <code>url</code>, <code>page</code>, <code>folder</code> (default), <code>subdomain</code>, <code>domain</code>.</li>
+  <li>Every scope keeps the configured scheme and port fixed. Scope widening never changes the scheme or port.</li>
+  <li>Folder scope does not widen to the site root. Path normalization percent-decodes, collapses slashes and removes dot segments, so <code>..</code> and <code>%2e%2e</code> cannot escape the folder.</li>
+  <li>Domain scope uses a built-in public suffix list. Unknown two-letter ccTLDs stay conservative. IP bases never widen to fake subdomains.</li>
+  <li>Forms with actions outside scope are skipped and counted. Optional <code>--sitemap</code> reads one scoped sitemap.xml and adds only in-scope URLs (max 100). <code>--swagger</code> adds paths from in-scope OpenAPI specs.</li>
+</ul>
+
+<h2>6. Security Controls and Authorization</h2>
+<table>
+  <tr><th>Control</th><th>Behaviour</th></tr>
+  <tr><td>Permission guard</td><td>Non-localhost targets are blocked with exit code 2 unless <code>--authorized</code> is given. Localhost and literal loopback targets work without it.</td></tr>
+  <tr><td>Central gate</td><td>Every request and redirect hop checks URL format, scope and DNS. All resolved IPs are validated; the chosen IP is pinned for the connection (DNS rebinding protection).</td></tr>
+  <tr><td>IP policy</td><td>Public IPs allowed. Loopback only for local targets. Private (RFC1918/ULA) blocked by default; <code>--allow-private</code> opts in for the base host only. Link-local, reserved, multicast and unspecified addresses are always blocked. Non-base hosts must resolve to public IPs only.</td></tr>
+  <tr><td>Redirects</td><td>Manual handling, max 5 hops, loop detection, invalid targets blocked, HTTPS to HTTP downgrade blocked, out-of-scope blocked.</td></tr>
+  <tr><td>Credentials</td><td>Cookie, Authorization, Proxy-Authorization and token-like headers are stripped on cross-origin hops. Digest auth is not used on cross-origin hops.</td></tr>
+  <tr><td>TLS module</td><td>Uses both remaining <code>--max-time</code> deadline and the validated pinned IP. Skipped visibly when <code>--proxy</code> is set.</td></tr>
+  <tr><td>Time limits</td><td><code>--max-time</code> covers crawl, checks and request timeouts; <code>--max-attack-time</code> covers active checks. Early stop is shown in every report that carries metadata.</td></tr>
+  <tr><td>Session files</td><td>Treated as untrusted input: format marker, version, checksum, types, lengths and collection limits are checked. Every URL-bearing field is re-validated against the current scope. Credentials and cookies are not saved.</td></tr>
+  <tr><td>Redaction</td><td>Sensitive query values, cookie values, auth headers, secret-like <code>SECRET_KEY=...</code> / <code>API_KEY: ...</code> values, URLs in evidence and module errors are masked in logs, verbose output and all six report formats.</td></tr>
+  <tr><td>CLI validation</td><td>Rejects invalid URLs, userinfo, bad ports, malformed headers/cookies, control characters, bad proxy URLs, non-finite numbers, invalid limits and missing directories with clear errors.</td></tr>
+</table>
+
+<h2>7. Detection Modules (17)</h2>
+<h3>Passive modules (9)</h3>
+<p><code>headers</code>, <code>cookies</code>, <code>info</code>, <code>cleartext</code>, <code>comments</code>, <code>csrf</code>, <code>robots</code>, <code>tls</code>, <code>tech</code>.</p>
+<p>Passive checks use the crawled pages. CSRF is a heuristic token-name check and is reported as Suspected with Low confidence. The TLS module checks only negotiated protocol version and certificate verification/expiry.</p>
+<h3>Safe active modules (8)</h3>
+<p><code>methods</code>, <code>backup</code>, <code>listing</code>, <code>cors</code>, <code>reflection</code>, <code>sqlerror</code>, <code>redirect</code>, <code>api</code>.</p>
+<p><code>reflection</code> reports only raw (not HTML-encoded) marker reflection. <code>sqlerror</code> compares against an original-value baseline. Both are reported as Suspected. <code>redirect</code> uses a reserved <code>.invalid</code> marker and does not follow it. <code>backup</code> evidence does not copy file content into the report.</p>
+
+<h2>8. Authentication and Session Support</h2>
+<ul>
+  <li>HTTP Basic auth and HTTP Digest auth are implemented and tested against local test servers.</li>
+  <li>Cookie string and JSON cookie file are validated before use.</li>
+  <li>Session save/resume validates schema, checksum and scope, and never stores credentials, cookies or sensitive headers.</li>
+  <li>NTLM, login-form auto-fill and browser cookie import are not implemented (safety or scope reason).</li>
+</ul>
+
+<h2>9. Reports and Output Formats</h2>
+<table>
+  <tr><th>Format</th><th>Content</th></tr>
+  <tr><td>HTML</td><td>Summary, configuration, discovered URLs, blocked requests, module errors, stop reason and findings.</td></tr>
+  <tr><td>JSON</td><td>Full summary object with metadata, blocked requests, errors, TLS status and findings.</td></tr>
+  <tr><td>TXT</td><td>Readable text summary with configuration, metadata, findings and errors.</td></tr>
+  <tr><td>CSV</td><td>Findings table only (severity, status, confidence, module, title, URL, parameter, evidence, detail, fix).</td></tr>
+  <tr><td>Markdown</td><td>Configuration, URLs, blocked requests, errors and detailed findings.</td></tr>
+  <tr><td>XML</td><td>Structured report with target, times, metadata, blocked requests, errors and findings.</td></tr>
+</table>
+<p>Every finding contains severity, status (Confirmed or Suspected), confidence, module, URL, parameter (when present), evidence, detail and fix. All formats are tested for secret leakage.</p>
+
+<h2 class="pagebreak">10. Testing Methodology and Actual Results</h2>
+<div class="box good">
+  <b>Final test run:</b> <code>python -m unittest discover -s tests -v</code><br>
+  <b>Total: 95 tests &nbsp;|&nbsp; Passed: 95 &nbsp;|&nbsp; Failed: 0 &nbsp;|&nbsp; Skipped: 0</b><br>
+  <span class="small">Run on Python 3.12.10 on Windows. No public website is contacted. The TLS test uses a local self-signed certificate and the local <code>openssl</code> CLI.</span>
+</div>
+<p>The test suite uses only controlled local components: local HTTP servers on 127.0.0.1, mocked DNS for public/private/rebinding cases, a local digest auth server, a local HTTP proxy, and a local TLS socket. Areas covered:</p>
+<ul>
+  <li>Compilation, <code>--version</code>, <code>--list-modules</code>, <code>--help</code> and invalid CLI input handling.</li>
+  <li>Scope enforcement (url, page, folder, subdomain, domain), scheme/port pinning and IDNA normalization.</li>
+  <li>Redirect safety, cross-origin credential stripping, loop/chain/downgrade blocking and form rejection.</li>
+  <li>Private IP policy, link-local/reserved blocking, loopback opt-in rules, all-DNS-answer validation and rebinding.</li>
+  <li>Session save/resume, tamper and scope rejection, no credential storage.</li>
+  <li>Redaction across logs and all six report formats; backup evidence and secret-key value masking.</li>
+  <li>Timeout, <code>--max-time</code>, <code>--max-attack-time</code> and TLS deadline behaviour.</li>
+  <li>Local TLS, local digest auth, local HTTP proxy, sitemap discovery, SQL baseline suppression and encoded reflection handling.</li>
+</ul>
+<div class="box warn">
+  <b>Not tested (and not claimed):</b> real public targets, real HTTPS CONNECT proxy/tunnel, environment proxy variables, SOCKS/Tor, headless browser crawling, NTLM, login-form automation, and platform-specific TLS probe behaviour against old servers.
+</div>
+
+<h2>11. Wapiti 3.2.10 Comparison (Honest)</h2>
+<table>
+  <tr><th>Feature area</th><th>Pigeon 3.0 status</th></tr>
+  <tr><td>Scope (url/page/folder/subdomain/domain), modules, level, start/exclude</td><td>Implemented and tested</td></tr>
+  <tr><td>Depth, limits, timeouts, delay, concurrency (checks only)</td><td>Implemented and tested; crawl is sequential</td></tr>
+  <tr><td>Custom headers, User-Agent, SSL verify off, Basic/Digest auth</td><td>Implemented and tested locally</td></tr>
+  <tr><td>Cookie string, JSON cookie file, session save/resume</td><td>Implemented and tested</td></tr>
+  <tr><td>HTTP/HTTPS proxy</td><td>Partial: local HTTP proxy tested; real HTTPS CONNECT untested; IP pinning depends on proxy</td></tr>
+  <tr><td>SQL injection, XSS, CSRF</td><td>Partial heuristic (Suspected); no blind/time-based or payload confirmation</td></tr>
+  <tr><td>TLS/SSL configuration</td><td>Partial: negotiated version and certificate verify/expiry only</td></tr>
+  <tr><td>Headers, cookies, CORS, info, backup, listing, methods, API docs, sitemap</td><td>Implemented</td></tr>
+  <tr><td>SSRF, XXE, command/LDAP/CRLF injection, path traversal, LFI/RFI, file upload</td><td>Missing (safety reason)</td></tr>
+  <tr><td>NTLM, login-form auto-fill, browser cookie import, SOCKS/Tor, MITM, headless JS</td><td>Missing</td></tr>
+</table>
+
+<h2>12. Limitations and Future Scope</h2>
+<ul>
+  <li>Heuristic SQLi, XSS and CSRF findings are signs only and stay Suspected; they need manual verification.</li>
+  <li>TLS audit is limited to version and certificate checks; no cipher suite, chain or OCSP audit.</li>
+  <li>With <code>--proxy</code>, destination IP pinning depends on the proxy; the TLS module is skipped and the reason is reported.</li>
+  <li>The public suffix list is built in and limited; unknown ccTLDs use conservative matching.</li>
+  <li>Session checksum detects corruption or simple edits but is not signed with a secret key.</li>
+  <li>Future work: tested HTTPS CONNECT proxy support, broader tested suffix data, optional manual verification guide, and more safe detection checks without adding attack payloads.</li>
+</ul>
+
+<h2>13. Conclusion</h2>
+<p>Pigeon 3.0 meets its safe-scanning goals with a centralized authorization gate, strict scope and private-IP policy, deadline-aware TLS checks, validated session resume, redacted reporting and automated local regression tests. The comparison with Wapiti 3.2.10 is documented honestly: Pigeon implements a smaller safe subset and does not claim full Wapiti parity or production readiness. The project is ready for academic submission with the limitations listed above.</p>
+
+<div class="footer">Pigeon 3.0 — Project Report. All test results reflect the final source on branch <code>pigeon-3.0-review</code> merged into <code>main</code>. No public website was scanned to produce this report.</div>
+
+</body>
+</html>
