@@ -505,6 +505,13 @@ def redact_text(text):
         r"(?i)\b(authorization|cookie|proxy-authorization|password|passwd|token|secret)"
         r"(\s*[:=]\s*)([^\s,;]+)",
         r"\1\2***", s)
+    # Also mask values of compound key names such as SECRET_KEY=...,
+    # API_KEY: ..., X-Api-Key: ..., SESSIONID=... .
+    s = re.sub(
+        r"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|"
+        r"api[_-]?key|apikey|private[_-]?key|authorization|cookie|session)"
+        r"[A-Za-z0-9_.-]*)(\s*[:=]\s*)([^\s,;]+)",
+        r"\1\2***", s)
     return s
 
 
@@ -1100,14 +1107,19 @@ class Scanner:
             return (scheme == self.base_scheme and host == self.base_hostname and
                     port == self.base_port and path == self.base_path_norm and
                     parts["query"] == self.base_query)
-        if self.scope == "subdomain":
-            return host == self.base_hostname or host.endswith("." + self.base_hostname)
-        if self.scope == "domain":
+        if self.scope in ("subdomain", "domain"):
+            # Scope widening never changes the scheme or the port.
+            if scheme != self.base_scheme or port != self.base_port:
+                return False
+            if is_ip_host(self.base_hostname):
+                # IP-address base: only that exact host is in scope.
+                return host == self.base_hostname
+            if self.scope == "subdomain":
+                return host == self.base_hostname or host.endswith("." + self.base_hostname)
             if host == self.base_hostname:
                 return True
             suffix = domain_scope_suffix(self.base_hostname)
             if not suffix:
-                # IP-address base: only that exact host is in domain scope.
                 return False
             return host == suffix or host.endswith("." + suffix)
         # folder scope (default): same scheme, host and port, and the
@@ -1680,8 +1692,8 @@ class Scanner:
                     "The file " + path + " can be downloaded without login. "
                     "It may contain secrets, source code or data.",
                     "Remove backup and config files from the web root. Block dotfiles in the server.",
-                    evidence="HTTP %d, %d bytes, first line: %s" % (
-                        status, len(body), body.strip().splitlines()[0][:80] if body.strip() else ""),
+                    evidence="HTTP %d, %d bytes (file content not written to the report)" % (
+                        status, len(body)),
                 )
 
     # ------------------------------------------------- active: listing module

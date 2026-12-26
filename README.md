@@ -165,12 +165,14 @@ malformed proxy) par Pigeon clear error deta hai aur exit code 2 deta hai.
   Jaise base `/app/` par `/` ya `/application/` in scope nahi hain.
   Path check se pehle percent-decoding, repeated slash collapse aur dot-segment
   (`..`, `%2e%2e`) removal hota hai, taaki encoded traversal scope na badha sake.
-- `subdomain`: base host aur uske subdomains.
-- `domain`: registrable domain tak. Built-in public suffix list use hoti hai
-  (jaise `co.uk`), isliye `example.co.uk` scan mein `another.co.uk` in scope
-  nahi aata. Unknown two-letter ccTLD par scope conservative rehta hai (sirf
-  base host aur uske subdomains). IP base par sirf wahi host. Hostname IDNA
-  (punycode) mein normalize hota hai.
+- `subdomain`: base host aur uske subdomains. Scheme aur port wahi rehte hain.
+- `domain`: registrable domain tak. Scheme aur port wahi rehte hain. Built-in
+  public suffix list use hoti hai (jaise `co.uk`), isliye `example.co.uk` scan
+  mein `another.co.uk` in scope nahi aata. Unknown two-letter ccTLD par scope
+  conservative rehta hai (sirf base host aur uske subdomains). IP base par
+  `subdomain` aur `domain` dono sirf wahi exact host (same scheme aur port)
+  allow karte hain; IP base par fake subdomain ya dusra port in scope nahi hota.
+  Hostname IDNA (punycode) mein normalize hota hai.
 - `--exclude` text match karta hai.
 
 ## Redirect, IP aur network safety
@@ -325,9 +327,13 @@ update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
 - Module errors aur exception text redact hote hain.
 - `-H`, `-C`, `--cookie-file` aur `--auth-password` ki values config report mein
   nahi jaati (sirf boolean flags).
-- Finding ke title, URL, evidence, detail aur fix sab redact hote hain. Saare
-  report formats (HTML, JSON, TXT, CSV, MD, XML) par credential/query-token
-  leakage test hota hai.
+- Finding ke title, URL, evidence, detail aur fix sab redact hote hain.
+  `password=...` ke saath `SECRET_KEY=...`, `API_KEY: ...`, `X-Api-Key=...`
+  jaise compound key names ki values bhi `***` ho jaati hain.
+- `backup` module ki evidence mein file ka content nahi jaata (sirf HTTP status
+  aur size), taaki exposed `.env`/config ka secret report mein leak na ho.
+- Saare report formats (HTML, JSON, TXT, CSV, MD, XML) par
+  credential/query-token leakage test hota hai.
 
 ## Wapiti 3.2.10 vs Pigeon (honest comparison)
 
@@ -425,7 +431,7 @@ badalta, exploit nahi karta aur traffic chhupata nahi.
 python3 -m unittest discover -s tests -v
 ```
 
-Test suite 93 unittest tests chalata hai: local HTTP test servers (127.0.0.1),
+Test suite 95 unittest tests chalata hai: local HTTP test servers (127.0.0.1),
 mocked DNS, local self-signed TLS fixture, local digest auth server aur local
 HTTP proxy. Koi bahar ki site nahi chhui jaati. Local self-signed TLS test ke
 liye `openssl` CLI chahiye; na ho to wo test skip hota hai.

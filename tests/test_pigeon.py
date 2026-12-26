@@ -621,33 +621,61 @@ class PigeonTestCase(unittest.TestCase):
         self.assertEqual(len(self.server.requests), 6)
 
     def test_cross_origin_redirect_strips_credentials(self):
-        other = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        other.lock = threading.Lock()
-        other.requests = []
-        th = threading.Thread(target=other.serve_forever, daemon=True)
-        th.start()
-        try:
-            target = "http://127.0.0.1:%d/landing" % other.server_address[1]
-            sc = pigeon.Scanner(self.base, modules=["headers"], delay=0, scope="domain",
-                                headers={"Authorization": "Basic dXNlcjpwYXNz",
-                                         "X-Api-Key": "secret-key-1"},
-                                cookie="session=xyz")
-            status, _, _, body, _ = sc.request(
-                self.base + "redir-cross?to=" + urllib.parse.quote(target, safe=""))
-            self.assertEqual(status, 200)
-            self.assertIn("landed", body)
-            self.assertEqual(sc.blocked_requests, [])
-            self.assertEqual(len(other.requests), 1)
-            first = self.server.requests[0]["headers"]
-            self.assertIn("authorization", first)
-            self.assertIn("cookie", first)
-            got = other.requests[0]["headers"]
-            self.assertNotIn("authorization", got)
-            self.assertNotIn("cookie", got)
-            self.assertNotIn("x-api-key", got)
-        finally:
-            other.shutdown()
-            other.server_close()
+        # Domain scope keeps the same scheme and port, so a cross-origin
+        # redirect inside scope goes to a subdomain on the same scheme/port.
+        calls = []
+
+        def fake_gai(host, port, *args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("93.184.216.34", port or 80))]
+
+        def fake_http(url, method="GET", data=None, timeout=10, headers=None, opener=None):
+            calls.append({"url": url, "headers": dict(headers or {}), "opener": opener})
+            if url.endswith("/start"):
+                return 302, {"Location": "http://sub.scan.example.com/landing"}, [], "", url
+            return 200, {}, [], "landed", url
+
+        sc = pigeon.Scanner("http://scan.example.com/", modules=["headers"], delay=0,
+                            scope="domain",
+                            headers={"Authorization": "Basic dXNlcjpwYXNz",
+                                     "X-Api-Key": "secret-key-1"},
+                            cookie="session=xyz")
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=fake_gai), \
+                mock.patch("pigeon.http_request", side_effect=fake_http):
+            status, _, _, body, _ = sc.request("http://scan.example.com/start")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, "landed")
+        self.assertEqual(sc.blocked_requests, [])
+        self.assertEqual(len(calls), 2)
+        first, second = calls
+        self.assertIn("Authorization", first["headers"])
+        self.assertIn("Cookie", first["headers"])
+        self.assertIn("X-Api-Key", first["headers"])
+        self.assertNotIn("Authorization", second["headers"])
+        self.assertNotIn("Cookie", second["headers"])
+        self.assertNotIn("X-Api-Key", second["headers"])
+        self.assertTrue(second["url"].startswith("http://sub.scan.example.com/landing"))
+        self.assertIs(first["opener"], sc.opener)
+        self.assertIs(second["opener"], sc.opener_cross)
+
+    def test_domain_and_subdomain_scope_keep_scheme_and_port(self):
+        sc = pigeon.Scanner("https://example.com/", scope="domain")
+        self.assertTrue(sc.in_scope("https://sub.example.com/a"))
+        self.assertFalse(sc.in_scope("http://example.com/a"))
+        self.assertFalse(sc.in_scope("http://sub.example.com/a"))
+        self.assertFalse(sc.in_scope("https://example.com:8443/a"))
+        sc2 = pigeon.Scanner("http://example.com:8080/", scope="subdomain")
+        self.assertTrue(sc2.in_scope("http://sub.example.com:8080/a"))
+        self.assertFalse(sc2.in_scope("http://sub.example.com/a"))
+        self.assertFalse(sc2.in_scope("https://sub.example.com:8080/a"))
+        self.assertFalse(sc2.in_scope("http://example.com/a"))
+        sc3 = pigeon.Scanner("http://127.0.0.1:8000/", scope="subdomain")
+        self.assertTrue(sc3.in_scope("http://127.0.0.1:8000/a"))
+        self.assertFalse(sc3.in_scope("http://x.127.0.0.1:8000/a"))
+        self.assertFalse(sc3.in_scope("http://127.0.0.1:9000/a"))
+        sc4 = pigeon.Scanner("http://127.0.0.1:8000/", scope="domain")
+        self.assertTrue(sc4.in_scope("http://127.0.0.1:8000/a"))
+        self.assertFalse(sc4.in_scope("http://127.0.0.1:9000/a"))
 
     def test_same_origin_redirect_keeps_credentials(self):
         sc = pigeon.Scanner(self.base, modules=["headers"], delay=0,
@@ -951,6 +979,19 @@ class PigeonTestCase(unittest.TestCase):
         t = pigeon.redact_text("failed at http://x/a?token=SECRET123 password=hunter2")
         self.assertNotIn("SECRET123", t)
         self.assertNotIn("hunter2", t)
+        t2 = pigeon.redact_text("SECRET_KEY=abc123 API_KEY: zzz999 X-Api-Key=key777")
+        self.assertNotIn("abc123", t2)
+        self.assertNotIn("zzz999", t2)
+        self.assertNotIn("key777", t2)
+
+    def test_backup_evidence_does_not_leak_file_content(self):
+        _, summary = self.scan(modules=["backup"])
+        env = [f for f in summary["findings"] if f["title"] == "Exposed file: .env"]
+        self.assertEqual(len(env), 1)
+        self.assertNotIn("SECRET_KEY=abc", env[0]["evidence"])
+        for name, renderer in pigeon.RENDERERS.items():
+            out = renderer(summary)
+            self.assertNotIn("SECRET_KEY=abc", out, msg=name)
 
     def test_verbose_and_reports_redact_tokens(self):
         with tempfile.TemporaryDirectory() as td:
