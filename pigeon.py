@@ -16,8 +16,11 @@ NOT try to hide its traffic. It only detects signs of problems.
 import argparse
 import base64
 import csv
+import hashlib
 import html
+import http.client
 import io
+import ipaddress
 import json
 import os
 import random
@@ -31,6 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
@@ -44,6 +48,52 @@ REQUEST_DELAY = 0.2
 MAX_BODY = 800_000
 MAX_FORMS = 30
 REDIRECT_MARKER_HOST = "pigeon-check.invalid"
+MAX_REDIRECTS = 5
+
+# Session file format (see load_state / save_state for validation limits)
+SESSION_MAGIC = "pigeon-session"
+SESSION_FORMAT_VERSION = 1
+MAX_SESSION_BYTES = 20 * 1024 * 1024
+MAX_SESSION_URLS = 10000
+MAX_SESSION_PAGES = 1000
+MAX_SESSION_FORMS = 1000
+MAX_SESSION_FINDINGS = 5000
+MAX_SESSION_CHECKS = 50000
+MAX_SESSION_BODY = 1_000_000
+
+SENSITIVE_PARAM_HINTS = (
+    "pass", "pwd", "token", "secret", "api_key", "apikey", "api-key",
+    "auth", "session", "sid", "cookie", "csrf", "jwt", "otp",
+    "signature", "credential",
+)
+_SENSITIVE_HEADER_EXACT = {
+    "authorization", "cookie", "proxy-authorization", "x-api-key", "api-key",
+    "x-auth-token", "x-session-token", "x-access-token",
+}
+_SENSITIVE_HEADER_PARTS = (
+    "authorization", "cookie", "token", "secret", "session", "api-key", "apikey",
+)
+
+# Common multi-label public suffixes used by registered_domain(). This is a
+# small built-in list (no extra package). Unknown ccTLD suffixes stay
+# conservative and never widen the scan scope.
+_MULTI_SUFFIX = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "sch.uk",
+    "co.in", "net.in", "org.in", "ac.in", "gov.in",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "com.br", "net.br", "org.br", "gov.br",
+    "com.cn", "net.cn", "org.cn", "gov.cn",
+    "com.mx", "com.tr", "com.sg", "com.hk", "com.tw", "com.ar",
+    "com.co", "com.pe", "com.ng", "com.eg", "com.sa", "com.pk",
+    "com.bd", "com.my", "com.ph", "com.vn", "com.ua", "com.pl",
+    "co.nz", "co.za", "co.kr", "co.id", "co.il", "co.th", "co.ke",
+}
+_SECOND_LEVEL_PUBLIC = {
+    "co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go",
+    "mil", "sch", "gob", "gouv",
+}
+REDIRECT_CODES = (301, 302, 303, 307, 308)
 
 # name, kind, description
 MODULES = [
@@ -97,12 +147,49 @@ def make_ssl_context(insecure):
     return ctx
 
 
+# Thread-local validated IP for the next connection (DNS pinning).
+_pin_state = threading.local()
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP connection pinned to the IP address that passed the safety gate."""
+
+    def connect(self):
+        ip = getattr(_pin_state, "ip", None)
+        if not ip or self._tunnel_host:
+            return super().connect()
+        self.sock = socket.create_connection((ip, self.port), self.timeout,
+                                             self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to the validated IP, with TLS SNI for the host."""
+
+    def connect(self):
+        ip = getattr(_pin_state, "ip", None)
+        if not ip or self._tunnel_host:
+            return super().connect()
+        self.sock = socket.create_connection((ip, self.port), self.timeout,
+                                             self.source_address)
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+
 def build_opener(proxy=None, ssl_ctx=None, digest_auth=None, follow_redirects=True):
-    handlers = []
+    handlers = [_PinnedHTTPHandler(),
+                _PinnedHTTPSHandler(context=ssl_ctx if ssl_ctx is not None
+                                    else ssl.create_default_context())]
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    if ssl_ctx is not None:
-        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
     if digest_auth:
         user, password = digest_auth
         pm = urllib.request.HTTPPasswordMgrWithDefaultRealm()
@@ -115,7 +202,10 @@ def build_opener(proxy=None, ssl_ctx=None, digest_auth=None, follow_redirects=Tr
 
 
 def http_request(url, method="GET", data=None, timeout=10, headers=None, opener=None):
-    """Send a request. Return (status, headers, set_cookie_list, body, final_url)."""
+    """Send one request (no automatic redirects). Internal low-level helper.
+    All Scanner traffic goes through Scanner.request(), which runs the
+    centralized safety checks and pinning before calling this function.
+    Return (status, headers, set_cookie_list, body, final_url)."""
     req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     if headers:
         req_headers.update(headers)
@@ -124,9 +214,10 @@ def http_request(url, method="GET", data=None, timeout=10, headers=None, opener=
         encoded = urllib.parse.urlencode(data).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
     req = urllib.request.Request(url, data=encoded, headers=req_headers, method=method)
-    do_open = opener.open if opener is not None else urllib.request.urlopen
+    if opener is None:
+        opener = build_opener(follow_redirects=False)
     try:
-        resp = do_open(req, timeout=timeout)
+        resp = opener.open(req, timeout=timeout)
         body = resp.read(MAX_BODY)
         charset = resp.headers.get_content_charset() or "utf-8"
         text = body.decode(charset, "replace")
@@ -145,6 +236,315 @@ def http_request(url, method="GET", data=None, timeout=10, headers=None, opener=
         return e.code, hdrs if hdrs else {}, set_cookies, text, url
     except Exception:
         return None, {}, [], "", url
+
+
+# ---------------------------------------------------------------------------
+# Validation, scope and redaction helpers
+# ---------------------------------------------------------------------------
+
+def _has_control_chars(text):
+    return any(ord(c) < 0x20 or ord(c) == 0x7f for c in text)
+
+
+def normalize_hostname(host):
+    """Lowercase hostname, with IDNA (punycode) normalization for names."""
+    if not host:
+        return ""
+    h = host.strip().rstrip(".").lower()
+    if not h:
+        return ""
+    try:
+        ipaddress.ip_address(h)
+        return h
+    except ValueError:
+        pass
+    try:
+        return h.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError("invalid hostname: %r" % (host,))
+
+
+def split_url_or_none(url):
+    """Parse and validate a URL. Return a dict or None. Rejects userinfo,
+    control characters, bad schemes, bad ports and invalid hostnames."""
+    if not isinstance(url, str) or not url:
+        return None
+    if _has_control_chars(url) or any(c.isspace() for c in url):
+        return None
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    scheme = (p.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if p.username is not None or p.password is not None:
+        return None
+    try:
+        port = p.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    try:
+        host = normalize_hostname(p.hostname or "")
+    except ValueError:
+        return None
+    if not host:
+        return None
+    default_port = 443 if scheme == "https" else 80
+    return {
+        "scheme": scheme,
+        "host": host,
+        "port": port or default_port,
+        "explicit_port": port,
+        "path": p.path or "/",
+        "query": p.query,
+    }
+
+
+def validate_target_url(raw):
+    """CLI/Scanner target URL validation. Return a normalized URL string."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("URL is empty")
+    url = raw.strip()
+    if _has_control_chars(url) or any(c.isspace() for c in url):
+        raise ValueError("URL must not contain spaces or control characters")
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise ValueError("URL could not be parsed")
+    scheme = (p.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("URL must start with http:// or https://")
+    if p.username is not None or p.password is not None:
+        raise ValueError("URL must not contain user:password@ (userinfo)")
+    try:
+        port = p.port
+    except ValueError:
+        raise ValueError("URL has an invalid port")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("URL port must be between 1 and 65535")
+    if not p.hostname:
+        raise ValueError("URL has no hostname")
+    host = normalize_hostname(p.hostname)
+    if ":" in host:
+        hostpart = "[" + host + "]"
+    else:
+        hostpart = host
+    netloc = hostpart + ((":" + str(port)) if port is not None else "")
+    path = p.path or "/"
+    return urllib.parse.urlunsplit((scheme, netloc, path, p.query, ""))
+
+
+def normalize_path(path):
+    """Canonical path for scope checks. Decodes percent-encoding (a few
+    rounds), turns backslashes into slashes, collapses repeated slashes and
+    removes dot segments. Used only for scope decisions."""
+    if not path:
+        return "/"
+    p = path.replace("\\", "/")
+    for _ in range(3):
+        dec = urllib.parse.unquote(p)
+        if dec == p:
+            break
+        p = dec
+    if _has_control_chars(p):
+        return "\x00invalid"
+    p = re.sub(r"/{2,}", "/", p)
+    trailing = p.endswith("/") or p.endswith("/.") or p.endswith("/..")
+    out = []
+    for seg in p.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(seg)
+    norm = "/" + "/".join(out)
+    if trailing and norm != "/":
+        norm += "/"
+    return norm
+
+
+def is_ip_host(host):
+    try:
+        ipaddress.ip_address((host or "").split("%")[0])
+        return True
+    except ValueError:
+        return False
+
+
+def domain_scope_suffix(host):
+    """Suffix that domain scope may widen to. Uses a built-in public suffix
+    list (no extra package). Unknown two-letter ccTLD patterns stay
+    conservative: only the base host itself and its own subdomains match.
+    Returns None for IP address hosts (no subdomain widening)."""
+    host = normalize_hostname(host)
+    if is_ip_host(host):
+        return None
+    labels = host.split(".")
+    if len(labels) <= 2:
+        return host
+    last2 = ".".join(labels[-2:])
+    tld = labels[-1]
+    if last2 in _MULTI_SUFFIX:
+        return ".".join(labels[-3:])
+    if len(tld) == 2 and labels[-2] in _SECOND_LEVEL_PUBLIC:
+        return ".".join(labels[-3:])
+    if len(tld) == 2:
+        # Unknown two-letter TLD: do not widen beyond the base host.
+        return host
+    return ".".join(labels[-2:])
+
+
+def registered_domain(host):
+    """Backward-friendly alias: registrable-domain estimate for scope use."""
+    suffix = domain_scope_suffix(host)
+    return suffix if suffix is not None else normalize_hostname(host)
+
+
+def is_public_ip(ip):
+    """True only for globally routable unicast addresses."""
+    try:
+        addr = ipaddress.ip_address(str(ip).split("%")[0])
+    except ValueError:
+        return False
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if (addr.is_private or addr.is_loopback or addr.is_link_local or
+            addr.is_reserved or addr.is_multicast or addr.is_unspecified):
+        return False
+    return bool(addr.is_global)
+
+
+def _is_sensitive_name(name):
+    n = (name or "").lower()
+    return any(h in n for h in SENSITIVE_PARAM_HINTS)
+
+
+def redact_url(url):
+    """Mask sensitive query values (and userinfo) for logs and reports."""
+    if not isinstance(url, str):
+        return url
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "***"
+    pairs = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+    sensitive = any(_is_sensitive_name(k) for k, _ in pairs)
+    has_userinfo = p.username is not None or p.password is not None
+    if not sensitive and not has_userinfo:
+        return url
+    netloc = p.netloc
+    if has_userinfo:
+        host = p.hostname or ""
+        if ":" in host:
+            host = "[" + host + "]"
+        try:
+            port = p.port
+        except ValueError:
+            port = None
+        netloc = host + ((":" + str(port)) if port else "")
+    query = p.query
+    if sensitive:
+        new_pairs = [(k, "***" if _is_sensitive_name(k) else v) for k, v in pairs]
+        query = urllib.parse.urlencode(new_pairs, safe="*")
+    return urllib.parse.urlunsplit((p.scheme, netloc, p.path, query, ""))
+
+
+def redact_text(text):
+    """Mask URLs with sensitive parameters and credential-like fields."""
+    s = str(text)
+
+    def repl(m):
+        u = m.group(0)
+        trail = ""
+        while u and u[-1] in ".,;:)]}'\"":
+            trail = u[-1] + trail
+            u = u[:-1]
+        return redact_url(u) + trail
+
+    s = re.sub(r"https?://[^\s\"'<>]+", repl, s)
+    s = re.sub(
+        r"(?i)\b(authorization|cookie|proxy-authorization|password|passwd|token|secret)"
+        r"(\s*[:=]\s*)([^\s,;]+)",
+        r"\1\2***", s)
+    return s
+
+
+def is_sensitive_header(name):
+    n = (name or "").strip().lower()
+    if n in _SENSITIVE_HEADER_EXACT:
+        return True
+    return any(h in n for h in _SENSITIVE_HEADER_PARTS)
+
+
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def validate_header(name, value):
+    if not isinstance(name, str) or not _HEADER_NAME_RE.match(name.strip()):
+        raise ValueError("invalid header name: %r" % (name,))
+    if not isinstance(value, str):
+        raise ValueError("header value must be text")
+    if "\r" in value or "\n" in value or "\x00" in value or \
+            _has_control_chars(value.replace("\t", "")):
+        raise ValueError("invalid header value for %s" % name.strip())
+    return name.strip(), value.strip()
+
+
+def validate_cookie_string(cookie):
+    if cookie is None:
+        return None
+    if not isinstance(cookie, str):
+        raise ValueError("cookie must be text")
+    if _has_control_chars(cookie):
+        raise ValueError("cookie contains control characters")
+    for part in cookie.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError("cookie must be in name=value form")
+        cname = part.split("=", 1)[0].strip()
+        if not cname:
+            raise ValueError("cookie has an empty name")
+    return cookie
+
+
+def validate_proxy(proxy):
+    if not proxy:
+        return None
+    if not isinstance(proxy, str) or _has_control_chars(proxy) or \
+            any(c.isspace() for c in proxy):
+        raise ValueError("invalid proxy URL")
+    p = urllib.parse.urlsplit(proxy)
+    if p.scheme.lower() not in ("http", "https"):
+        raise ValueError("proxy must start with http:// or https://")
+    if p.username is not None or p.password is not None:
+        raise ValueError("proxy URL must not contain userinfo")
+    if not p.hostname:
+        raise ValueError("proxy URL has no host")
+    try:
+        port = p.port
+    except ValueError:
+        raise ValueError("proxy URL has an invalid port")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("proxy port must be between 1 and 65535")
+    normalize_hostname(p.hostname)
+    return proxy
+
+
+def session_checksum(payload):
+    """SHA-256 over the session payload (without the checksum field).
+    This detects accidental edits or corruption. It is NOT a secret-key
+    signature, so it does not stop a deliberate attacker from recomputing
+    it; load_state() validates every field again regardless."""
+    data = {k: v for k, v in payload.items() if k != "checksum"}
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -212,17 +612,31 @@ def strip_fragment(url):
 
 def load_cookie_file(path):
     """Read a JSON cookie file. Accepts {"name": "value"} or a list of
-    {"name": ..., "value": ...} objects. Returns a Cookie header string."""
+    {"name": ..., "value": ...} objects. Returns a Cookie header string.
+    Input is validated: no control characters or newlines."""
+    if os.path.getsize(path) > 1024 * 1024:
+        raise ValueError("cookie file is too large (max 1 MB)")
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
+
+    def one(name, value):
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("cookie name must be non-empty text")
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            raise ValueError("cookie value must be text or a number")
+        item = "%s=%s" % (name.strip(), value)
+        validate_cookie_string(item)
+        return item
+
     parts = []
     if isinstance(data, dict):
         for k, v in data.items():
-            parts.append("%s=%s" % (k, v))
+            parts.append(one(k, v))
     elif isinstance(data, list):
         for c in data:
-            if isinstance(c, dict) and c.get("name") is not None:
-                parts.append("%s=%s" % (c["name"], c.get("value", "")))
+            if not isinstance(c, dict) or c.get("name") is None:
+                raise ValueError("cookie list items must be objects with a name")
+            parts.append(one(c["name"], c.get("value", "")))
     else:
         raise ValueError("cookie file must be a JSON object or a list of cookie objects")
     return "; ".join(parts)
@@ -242,11 +656,70 @@ class Scanner:
                  proxy=None, digest_auth=None, concurrency=1, max_time=0,
                  max_attack_time=0, use_swagger=False, session_path=None,
                  config=None):
-        self.base_url = strip_fragment(base_url)
-        parsed = urllib.parse.urlparse(self.base_url)
+        self.base_url = validate_target_url(base_url)
+        parsed = urllib.parse.urlsplit(self.base_url)
+        self.base_scheme = parsed.scheme.lower()
+        self.base_hostname = normalize_hostname(parsed.hostname or "")
+        self.base_port = parsed.port or (443 if self.base_scheme == "https" else 80)
+        self.base_netloc = parsed.netloc
         self.base_host = parsed.netloc.lower()
-        self.base_hostname = (parsed.hostname or "").lower()
-        self.base_prefix = parsed.path if parsed.path.endswith("/") else parsed.path.rsplit("/", 1)[0] + "/"
+        if scope not in ("url", "page", "folder", "subdomain", "domain"):
+            raise ValueError("unsupported scope: %r" % (scope,))
+        self.scope = scope
+
+        def _is_int(v):
+            return isinstance(v, int) and not isinstance(v, bool)
+
+        if not _is_int(max_pages) or max_pages < 1:
+            raise ValueError("max_pages must be 1 or more")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or \
+                timeout <= 0 or timeout > 3600:
+            raise ValueError("timeout must be greater than 0 and at most 3600 seconds")
+        if isinstance(delay, bool) or not isinstance(delay, (int, float)) or \
+                delay < 0 or delay > 3600:
+            raise ValueError("delay must be between 0 and 3600 seconds")
+        if isinstance(max_time, bool) or not isinstance(max_time, (int, float)) or \
+                max_time < 0:
+            raise ValueError("max_time must be 0 or more seconds")
+        if isinstance(max_attack_time, bool) or not isinstance(max_attack_time, (int, float)) or \
+                max_attack_time < 0:
+            raise ValueError("max_attack_time must be 0 or more seconds")
+        if not _is_int(depth) or depth < 0:
+            raise ValueError("depth must be 0 or more")
+        if not _is_int(max_links_per_page) or max_links_per_page < 0:
+            raise ValueError("max_links_per_page must be 0 or more")
+        if not _is_int(max_params) or max_params < 1:
+            raise ValueError("max_params must be 1 or more")
+        if not _is_int(max_files_per_dir) or max_files_per_dir < 1:
+            raise ValueError("max_files_per_dir must be 1 or more")
+        if not _is_int(concurrency) or concurrency < 1 or concurrency > 32:
+            raise ValueError("concurrency must be between 1 and 32")
+
+        raw_path = parsed.path or "/"
+        if raw_path == "/":
+            self.base_prefix = "/"
+        elif raw_path.endswith("/"):
+            self.base_prefix = raw_path
+        else:
+            last = raw_path.rsplit("/", 1)[-1]
+            if "." in last:
+                self.base_prefix = raw_path.rsplit("/", 1)[0] + "/"
+            else:
+                # /app without a trailing slash is treated as a folder, not as
+                # a file in the site root (that would widen the scope).
+                self.base_prefix = raw_path + "/"
+        self.base_path_norm = normalize_path(raw_path)
+        self.base_query = parsed.query
+
+        validated_headers = {}
+        for k, v in dict(headers or {}).items():
+            nk, nv = validate_header(k, v)
+            validated_headers[nk] = nv
+        self.headers = validated_headers
+        self.cookie = validate_cookie_string(cookie) if cookie else None
+        self.proxy = validate_proxy(proxy)
+        self.proxy_used = bool(self.proxy)
+
         self.max_pages = max_pages
         self.delay = delay
         self.findings = []
@@ -257,22 +730,19 @@ class Scanner:
         self.rejected_forms = 0
         self.requests_sent = 0
         self.verbose = verbose
-        self.scope = scope
         self.excludes = list(excludes or [])
         self.extra_starts = list(extra_starts or [])
-        self.depth = depth or 0
-        self.timeout = timeout or 10
-        self.headers = dict(headers or {})
-        self.cookie = cookie
+        self.depth = depth
+        self.timeout = timeout
         self.skip_params = set(skip_params or [])
         self.include_params = set(include_params or [])
         self.remove_params = set(remove_params or [])
-        self.max_links_per_page = max_links_per_page or 0
-        self.max_params = max_params if max_params and max_params > 0 else 100
-        self.max_files_per_dir = max_files_per_dir if max_files_per_dir and max_files_per_dir > 0 else 10
-        self.max_time = max_time or 0
-        self.max_attack_time = max_attack_time or 0
-        self.concurrency = max(1, int(concurrency or 1))
+        self.max_links_per_page = max_links_per_page
+        self.max_params = max_params
+        self.max_files_per_dir = max_files_per_dir
+        self.max_time = max_time
+        self.max_attack_time = max_attack_time
+        self.concurrency = concurrency
         self.use_swagger = bool(use_swagger)
         self.session_path = session_path
         self.config = config or {}
@@ -285,6 +755,11 @@ class Scanner:
         self.module_errors = []
         self.start_time = None
         self.end_time = None
+        self.blocked_requests = []
+        self.stop_reason = None
+        self.tls_status = None
+        self._approved_ips = None
+        self.allow_https_downgrade = False
 
         self.modules = set(modules or MODULE_NAMES)
         if not use_active:
@@ -292,11 +767,11 @@ class Scanner:
 
         self.ssl_ctx = make_ssl_context(insecure)
         self.digest_auth = digest_auth
-        self.opener = build_opener(proxy=proxy, ssl_ctx=self.ssl_ctx,
-                                   digest_auth=digest_auth, follow_redirects=True)
-        self.no_redirect_opener = build_opener(proxy=proxy, ssl_ctx=self.ssl_ctx,
-                                               digest_auth=digest_auth,
-                                               follow_redirects=False)
+        self.opener = build_opener(proxy=self.proxy, ssl_ctx=self.ssl_ctx,
+                                   digest_auth=digest_auth, follow_redirects=False)
+        self.opener_cross = build_opener(proxy=self.proxy, ssl_ctx=self.ssl_ctx,
+                                         digest_auth=None, follow_redirects=False)
+        self.no_redirect_opener = self.opener
 
     def on(self, module):
         return module in self.modules
@@ -305,6 +780,7 @@ class Scanner:
     def add_finding(self, module, title, severity, url, detail, fix, key=None,
                     status="Confirmed", confidence="High", parameter=None,
                     evidence=None):
+        url = redact_url(url)
         k = (module, key or title, url)
         with self.lock:
             if k in self.seen_checks:
@@ -318,37 +794,217 @@ class Scanner:
                 "confidence": confidence,
                 "url": url,
                 "parameter": parameter,
-                "evidence": evidence or "",
+                "evidence": redact_text(evidence or ""),
                 "detail": detail,
                 "fix": fix,
             })
 
-    # --------------------------------------------------------------- request
-    def request(self, url, method="GET", data=None, headers=None,
-                follow_redirects=True):
-        with self.lock:
-            self.requests_sent += 1
-        if self.verbose:
-            print("    -> %s %s" % (method, url))
-        if self.delay:
-            time.sleep(self.delay)
-        merged = dict(self.headers)
-        if self.cookie:
-            merged["Cookie"] = self.cookie
-        if headers:
-            merged.update(headers)
-        opener = self.opener if follow_redirects else self.no_redirect_opener
-        return http_request(url, method=method, data=data, headers=merged,
-                            timeout=self.timeout, opener=opener)
+    # ------------------------------------------------- time and stop reason
+    def _mark_time_stop(self, reason):
+        if not self.stop_reason:
+            self.stop_reason = reason
 
-    # ----------------------------------------------------------------- time
     def out_of_time(self):
-        return bool(self.deadline and time.monotonic() > self.deadline)
+        if self.deadline and time.monotonic() > self.deadline:
+            self._mark_time_stop("max_time")
+            return True
+        return False
 
     def out_of_attack_time(self):
         if self.out_of_time():
             return True
-        return bool(self.attack_deadline and time.monotonic() > self.attack_deadline)
+        if self.attack_deadline and time.monotonic() > self.attack_deadline:
+            self._mark_time_stop("max_attack_time")
+            return True
+        return False
+
+    # ---------------------------------------------- centralized request gate
+    def _record_blocked(self, url, reason):
+        entry = {"url": redact_url(url), "reason": reason}
+        with self.lock:
+            self.blocked_requests.append(entry)
+        if self.verbose:
+            print("  [blocked] %s (%s)" % (entry["url"], reason))
+
+    def _resolve_ips(self, host, port):
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        ips = []
+        for info in infos:
+            ip = str(info[4][0])
+            if "%" in ip:
+                ip = ip.split("%")[0]
+            if ip not in ips:
+                ips.append(ip)
+        return ips
+
+    def _approved_base_ips(self):
+        if self._approved_ips is None:
+            try:
+                self._approved_ips = self._resolve_ips(self.base_hostname, self.base_port)
+            except (OSError, UnicodeError):
+                self._approved_ips = []
+        return self._approved_ips
+
+    def authorize_request(self, url):
+        """The single network authorization gate. Returns
+        (blocked_reason_or_None, pinned_ip_or_None). Checks: URL format,
+        scan scope, DNS resolution and IP address class. Loopback, private,
+        link-local, reserved and multicast addresses are blocked unless the
+        host is exactly the approved target host AND the address is one that
+        the target host itself resolved to. The returned IP is pinned for
+        the actual connection (DNS rebinding protection)."""
+        parts = split_url_or_none(url)
+        if parts is None:
+            return "invalid URL (scheme, host, port or userinfo)", None
+        if not self.in_scope(url):
+            return "URL is outside the configured scan scope", None
+        host = parts["host"]
+        port = parts["port"]
+        try:
+            ips = self._resolve_ips(host, port)
+        except (OSError, UnicodeError):
+            return "DNS resolution failed for %s" % host, None
+        if not ips:
+            return "DNS resolution returned no address for %s" % host, None
+        base_ips = self._approved_base_ips()
+        chosen = None
+        for ip in ips:
+            if is_public_ip(ip):
+                if chosen is None:
+                    chosen = ip
+                continue
+            if host == self.base_hostname and ip in base_ips:
+                if chosen is None:
+                    chosen = ip
+                continue
+            kind = "prohibited address"
+            if not chosen and not is_public_ip(ip):
+                kind = "blocked non-public address"
+            return "%s %s (loopback/private/link-local/reserved) for host %s" % (
+                kind, ip, host), None
+        return None, chosen
+
+    def _same_origin(self, url):
+        parts = split_url_or_none(url)
+        if parts is None:
+            return False
+        return (parts["scheme"], parts["host"], parts["port"]) == (
+            self.base_scheme, self.base_hostname, self.base_port)
+
+    @staticmethod
+    def _header_value(headers, wanted):
+        if not headers:
+            return ""
+        try:
+            val = headers.get(wanted)
+            if val:
+                return str(val)
+        except Exception:
+            pass
+        try:
+            for k, v in dict(headers).items():
+                if str(k).lower() == wanted.lower():
+                    return str(v)
+        except Exception:
+            pass
+        return ""
+
+    def request(self, url, method="GET", data=None, headers=None,
+                follow_redirects=True):
+        """All Scanner HTTP traffic goes through here. It enforces the
+        central authorization gate on every hop, handles redirects manually
+        with loop/chain/downgrade checks, strips credentials on cross-origin
+        hops, pins validated IPs and applies time limits."""
+        current = strip_fragment(url)
+        seen_urls = {current}
+        redirects = 0
+        first_origin = None
+        while True:
+            if self.out_of_time():
+                return None, {}, [], "", current
+            reason, pin = self.authorize_request(current)
+            if reason:
+                self._record_blocked(current, reason)
+                return None, {}, [], "", current
+            if first_origin is None:
+                p = split_url_or_none(current)
+                first_origin = (p["scheme"], p["host"], p["port"])
+            cross_origin = not self._same_origin(current)
+
+            merged = dict(self.headers)
+            if self.cookie:
+                merged["Cookie"] = self.cookie
+            if headers:
+                merged.update(headers)
+            if cross_origin:
+                merged = {k: v for k, v in merged.items()
+                          if not is_sensitive_header(k)}
+
+            remaining = None
+            if self.deadline:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    self._mark_time_stop("max_time")
+                    return None, {}, [], "", current
+            timeout = self.timeout
+            if remaining is not None:
+                timeout = max(0.05, min(timeout, remaining))
+            if self.delay:
+                sleep_for = self.delay
+                if remaining is not None:
+                    sleep_for = min(sleep_for, max(0.0, remaining))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                if self.out_of_time():
+                    return None, {}, [], "", current
+
+            with self.lock:
+                self.requests_sent += 1
+            if self.verbose:
+                print("    -> %s %s" % (method, redact_url(current)))
+            opener = self.opener if not cross_origin else self.opener_cross
+            target_url = current
+            if "\r" in target_url or "\n" in target_url:
+                self._record_blocked(current, "URL contains control characters")
+                return None, {}, [], "", current
+            _pin_state.ip = None if self.proxy_used else pin
+            try:
+                status, hdrs, scookies, body, _ = http_request(
+                    current, method=method, data=data, headers=merged,
+                    timeout=timeout, opener=opener)
+            finally:
+                _pin_state.ip = None
+
+            if status in REDIRECT_CODES:
+                loc = self._header_value(hdrs, "Location").strip()
+                if not loc:
+                    return status, hdrs, scookies, body, current
+                if not follow_redirects:
+                    return status, hdrs, scookies, body, current
+                newurl = strip_fragment(urllib.parse.urljoin(current, loc))
+                redirects += 1
+                if redirects > MAX_REDIRECTS:
+                    self._record_blocked(newurl, "too many redirects (limit %d)" % MAX_REDIRECTS)
+                    return None, {}, [], "", current
+                old_parts = split_url_or_none(current)
+                new_parts = split_url_or_none(newurl)
+                if new_parts is None:
+                    self._record_blocked(newurl, "invalid redirect target")
+                    return None, {}, [], "", current
+                if old_parts and old_parts["scheme"] == "https" and \
+                        new_parts["scheme"] == "http" and not self.allow_https_downgrade:
+                    self._record_blocked(newurl, "redirect blocked: HTTPS to HTTP downgrade")
+                    return None, {}, [], "", current
+                if newurl in seen_urls:
+                    self._record_blocked(newurl, "redirect loop detected")
+                    return None, {}, [], "", current
+                seen_urls.add(newurl)
+                if status in (301, 302, 303) and method not in ("GET", "HEAD"):
+                    method = "GET"
+                    data = None
+                current = newurl
+                continue
+            return status, hdrs, scookies, body, current
 
     # ---------------------------------------------------------------- scope
     def in_scope(self, url, depth=0):
@@ -357,23 +1013,37 @@ class Scanner:
         for ex in self.excludes:
             if ex and ex in url:
                 return False
-        p = urllib.parse.urlparse(url)
-        if p.scheme not in ("http", "https"):
+        parts = split_url_or_none(url)
+        if parts is None:
             return False
-        host = (p.hostname or "").lower()
+        scheme = parts["scheme"]
+        host = parts["host"]
+        port = parts["port"]
+        path = normalize_path(parts["path"])
+        if path.startswith("/\x00"):
+            return False
         if self.scope in ("url", "page"):
-            return strip_fragment(url) == strip_fragment(self.base_url)
+            return (scheme == self.base_scheme and host == self.base_hostname and
+                    port == self.base_port and path == self.base_path_norm and
+                    parts["query"] == self.base_query)
         if self.scope == "subdomain":
             return host == self.base_hostname or host.endswith("." + self.base_hostname)
         if self.scope == "domain":
-            root = ".".join(self.base_hostname.split(".")[-2:])
-            return host == self.base_hostname or host.endswith("." + root)
-        # folder scope (default)
-        if host != self.base_hostname or (p.netloc or "").lower() != self.base_host:
+            if host == self.base_hostname:
+                return True
+            suffix = domain_scope_suffix(self.base_hostname)
+            if not suffix:
+                # IP-address base: only that exact host is in domain scope.
+                return False
+            return host == suffix or host.endswith("." + suffix)
+        # folder scope (default): same scheme, host and port, and the
+        # normalized path must stay inside the configured folder prefix.
+        if scheme != self.base_scheme or host != self.base_hostname or port != self.base_port:
             return False
-        path = p.path or "/"
         prefix = self.base_prefix
-        return path.startswith(prefix) or path == prefix.rstrip("/") or path in ("", "/")
+        if prefix == "/":
+            return True
+        return path.startswith(prefix) or path == prefix.rstrip("/")
 
     def clean_link(self, url):
         if not self.remove_params:
@@ -407,10 +1077,10 @@ class Scanner:
             status, headers, cookies, body, final_url = self.request(url)
             if status is None:
                 if self.verbose:
-                    print("  [fail] %s" % url)
+                    print("  [fail] %s" % redact_url(url))
                 continue
             if self.verbose:
-                print("  [page] %s  status=%s  size=%d" % (url, status, len(body)))
+                print("  [page] %s  status=%s  size=%d" % (redact_url(url), status, len(body)))
             page = {
                 "url": url, "status": status, "headers": dict(headers),
                 "cookies": cookies, "body": body, "final_url": final_url,
@@ -424,7 +1094,7 @@ class Scanner:
                     # Safety: never submit a form to a host outside the scope.
                     self.rejected_forms += 1
                     if self.verbose:
-                        print("  [skip form] action outside scope: %s" % action_url)
+                        print("  [skip form] action outside scope: %s" % redact_url(action_url))
                     continue
                 form["page"] = url
                 form["action_url"] = action_url
@@ -449,6 +1119,8 @@ class Scanner:
     # ---------------------------------------------- passive: headers module
     def check_headers(self):
         for page in self.pages:
+            if self.out_of_time():
+                return
             h = {k.lower(): v for k, v in dict(page["headers"]).items()}
             url = page["url"]
             if "x-content-type-options" not in h:
@@ -492,6 +1164,8 @@ class Scanner:
     # ---------------------------------------------- passive: cookies module
     def check_cookies(self):
         for page in self.pages:
+            if self.out_of_time():
+                return
             for cookie in page["cookies"]:
                 lc = cookie.lower()
                 name = cookie.split("=")[0].strip()
@@ -501,7 +1175,7 @@ class Scanner:
                         "Cookie '" + name + "' is set without the Secure attribute.",
                         "Add the Secure flag to the cookie.",
                         key="cookie-secure-" + name,
-                        evidence="Set-Cookie: " + cookie.split(";")[0],
+                        evidence="Set-Cookie: " + name + "=*** (value redacted)",
                     )
                 if "httponly" not in lc:
                     self.add_finding(
@@ -523,6 +1197,8 @@ class Scanner:
     # ------------------------------------------------- passive: info module
     def check_info(self):
         for page in self.pages:
+            if self.out_of_time():
+                return
             h = {k.lower(): v for k, v in dict(page["headers"]).items()}
             server = h.get("server", "")
             if server and re.search(r"\d", server):
@@ -544,6 +1220,8 @@ class Scanner:
     # -------------------------------------------- passive: cleartext module
     def check_cleartext(self):
         for page in self.pages:
+            if self.out_of_time():
+                return
             if page["url"].lower().startswith("http://"):
                 self.add_finding(
                     "cleartext", "Page uses plain HTTP", "Medium", page["url"],
@@ -551,6 +1229,8 @@ class Scanner:
                     "Use HTTPS for all pages.",
                 )
         for form in self.forms:
+            if self.out_of_time():
+                return
             has_password = any(i["type"] == "password" for i in form["inputs"])
             if has_password and form["page"].lower().startswith("http://"):
                 self.add_finding(
@@ -566,6 +1246,8 @@ class Scanner:
         keywords = ("todo", "fixme", "password", "passwd", "secret", "api_key",
                     "apikey", "debug", "admin", "token", "hack", "bug")
         for page in self.pages:
+            if self.out_of_time():
+                return
             for m in re.finditer(r"<!--(.*?)-->", page["body"], re.DOTALL):
                 comment = " ".join(m.group(1).split())
                 if not comment:
@@ -584,23 +1266,40 @@ class Scanner:
 
     # ------------------------------------------------ passive: csrf module
     def check_csrf(self):
+        """Heuristic only. A token-like field name is treated as a sign that a
+        token may exist. Pigeon does NOT verify token randomness, rotation or
+        server-side enforcement. Missing token fields are reported as
+        Suspected with low confidence, never as Confirmed."""
         token_hint = ("token", "csrf", "nonce", "authenticity", "_token", "requestverification")
         for form in self.forms:
+            if self.out_of_time():
+                return
             if form["method"] != "POST":
                 continue
             names = [i["name"].lower() for i in form["inputs"]]
             if not any(any(h in n for h in token_hint) for n in names):
                 self.add_finding(
                     "csrf", "POST form may lack CSRF token", "Medium", form["action_url"],
-                    "Form fields: " + ", ".join(names) + ". No hidden token field was found.",
-                    "Add a per-session CSRF token and check it on the server.",
-                    status="Suspected", confidence="Medium",
-                    evidence="Form fields: " + ", ".join(names),
+                    "Heuristic result: no token-like field name was found. "
+                    "Form fields: " + ", ".join(names) + ". This does not prove the form is "
+                    "vulnerable. CSRF protection can also use SameSite cookies, Origin/Referer "
+                    "checks or custom headers, and a token field may exist without being checked "
+                    "by the server. Pigeon cannot verify server-side token validation.",
+                    "Add a per-session CSRF token, check it on the server, and set "
+                    "SameSite=Lax or SameSite=Strict on session cookies. Verify manually.",
+                    status="Suspected", confidence="Low",
+                    evidence="No token-like input name. Form fields: " + ", ".join(names),
                 )
 
     # ---------------------------------------------- passive: robots module
     def check_robots(self):
-        url = urllib.parse.urljoin(self.base_url, "/robots.txt")
+        url = "%s://%s/robots.txt" % (self.base_scheme, self.base_netloc)
+        if not self.in_scope(url):
+            # Folder scope (for example /app/): root robots.txt is outside the
+            # approved scope, so Pigeon does not request it.
+            if self.verbose:
+                print("  [skip] robots.txt outside scope: " + redact_url(url))
+            return
         status, _, _, body, _ = self.request(url)
         if status != 200 or not body:
             return
@@ -622,33 +1321,79 @@ class Scanner:
 
     # ------------------------------------------------- passive: tls module
     def check_tls(self):
-        p = urllib.parse.urlparse(self.base_url)
+        """Limited TLS checks: negotiated protocol version (legacy probe) and
+        certificate verification/expiry. Pigeon does NOT audit cipher suites,
+        renegotiation, OCSP or the full chain. This check does not use
+        --proxy (a direct socket would bypass the proxy), so it is skipped
+        and the reason is written to module_errors. Connection or TLS errors
+        are recorded visibly and are never reported as a pass."""
+        p = urllib.parse.urlsplit(self.base_url)
         if p.scheme != "https" or not p.hostname:
-            return
-        host = p.hostname
-        port = p.port or 443
-        version = None
+            self.tls_status = "not applicable (target is not HTTPS)"
+            return None
+        if self.proxy_used:
+            msg = "tls: skipped because --proxy is set (a direct TLS socket would bypass the proxy)"
+            self.tls_status = "skipped (proxy configured)"
+            with self.lock:
+                self.module_errors.append(msg)
+            if self.verbose:
+                print("[!] " + msg)
+            return None
+        host = self.base_hostname
+        port = self.base_port
+        if self.out_of_time():
+            return None
+        reason, pin = self.authorize_request(self.base_url)
+        if reason:
+            self._record_blocked(self.base_url, reason)
+            self.tls_status = "skipped (blocked)"
+            with self.lock:
+                self.module_errors.append("tls: skipped (%s)" % reason)
+            return None
+        connect_ip = pin or host
         try:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-            with socket.create_connection((host, port), timeout=self.timeout) as raw:
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    ctx.minimum_version = ssl.TLSVersion.TLSv1
+            except (AttributeError, ValueError):
+                pass
+            with socket.create_connection((connect_ip, port), timeout=self.timeout) as raw:
                 with ctx.wrap_socket(raw, server_hostname=host) as s:
                     version = s.version() or ""
             if version in ("SSLv3", "TLSv1", "TLSv1.1"):
+                self.tls_status = "legacy protocol detected"
                 self.add_finding(
                     "tls", "Old TLS version negotiated", "High", self.base_url,
                     "The server negotiated " + version + ". Old TLS versions have known weaknesses.",
                     "Allow only TLS 1.2 and TLS 1.3 on the server.",
                     evidence="Negotiated protocol: " + version,
                 )
-        except Exception:
-            pass
+            else:
+                self.tls_status = "protocol version checked (%s)" % (version or "unknown")
+        except (OSError, ssl.SSLError) as e:
+            self.tls_status = "protocol probe failed"
+            msg = "tls: protocol probe failed: %s" % redact_text(str(e) or e.__class__.__name__)
+            with self.lock:
+                self.module_errors.append(msg)
+            if self.verbose:
+                print("[!] " + msg)
+        except Exception as e:
+            self.tls_status = "protocol probe failed"
+            msg = "tls: protocol probe error: %s" % redact_text(str(e) or e.__class__.__name__)
+            with self.lock:
+                self.module_errors.append(msg)
+        if self.out_of_time():
+            return None
         try:
             vctx = ssl.create_default_context()
-            with socket.create_connection((host, port), timeout=self.timeout) as raw:
+            with socket.create_connection((connect_ip, port), timeout=self.timeout) as raw:
                 with vctx.wrap_socket(raw, server_hostname=host) as s2:
                     cert = s2.getpeercert()
+            self.tls_status = "certificate verified"
             not_after = cert.get("notAfter")
             if not_after:
                 exp = parsedate_to_datetime(not_after)
@@ -668,6 +1413,7 @@ class Scanner:
                         evidence="notAfter: " + not_after,
                     )
         except ssl.SSLCertVerificationError as e:
+            self.tls_status = "certificate verification failed"
             self.add_finding(
                 "tls", "TLS certificate could not be verified", "Medium", self.base_url,
                 "Certificate verification failed. The certificate may be self-signed, "
@@ -676,14 +1422,27 @@ class Scanner:
                 status="Suspected", confidence="Medium",
                 evidence=str(e)[:200],
             )
-        except Exception:
-            pass
+        except (OSError, ssl.SSLError) as e:
+            self.tls_status = "certificate check failed"
+            msg = "tls: certificate check failed: %s" % redact_text(str(e) or e.__class__.__name__)
+            with self.lock:
+                self.module_errors.append(msg)
+            if self.verbose:
+                print("[!] " + msg)
+        except Exception as e:
+            self.tls_status = "certificate check failed"
+            msg = "tls: certificate check error: %s" % redact_text(str(e) or e.__class__.__name__)
+            with self.lock:
+                self.module_errors.append(msg)
+        return None
 
     # ------------------------------------------------ passive: tech module
     def check_tech(self):
         found = []
         evidence = []
         for page in self.pages[:3]:
+            if self.out_of_time():
+                return
             h = {k.lower(): v for k, v in dict(page["headers"]).items()}
             server = h.get("server", "")
             for name, pat in (("Apache", r"apache"), ("nginx", r"nginx"),
@@ -735,6 +1494,8 @@ class Scanner:
 
     # ------------------------------------------------- active: methods module
     def check_methods(self):
+        if self.out_of_attack_time():
+            return
         status, headers, _, _, _ = self.request(self.base_url, method="OPTIONS")
         if status is None:
             return
@@ -810,6 +1571,8 @@ class Scanner:
     # ------------------------------------------------- active: listing module
     def check_listing(self):
         for page in self.pages:
+            if self.out_of_time():
+                return
             body = page["body"]
             if "Index of /" in body or "Directory listing for" in body or "Directory Listing For" in body:
                 self.add_finding(
@@ -821,6 +1584,8 @@ class Scanner:
 
     # ---------------------------------------------------- active: cors module
     def check_cors(self):
+        if self.out_of_attack_time():
+            return
         origin = "https://pigeon-check.invalid"
         status, headers, _, _, _ = self.request(self.base_url, headers={"Origin": origin})
         if status is None:
@@ -884,6 +1649,8 @@ class Scanner:
     def check_api(self):
         specs = self.fetch_specs()
         for url, data in specs.items():
+            if self.out_of_attack_time():
+                return
             n_paths = len(data.get("paths", {}))
             ver = data.get("openapi") or data.get("swagger") or ""
             self.add_finding(
@@ -954,12 +1721,15 @@ class Scanner:
                 if status is not None and body and probe in body:
                     self.add_finding(
                         "reflection", "Reflected input found (possible XSS)", "High", url,
-                        "Parameter '" + name + "' is reflected unescaped. "
-                        "Check this by hand for cross-site scripting.",
-                        "Encode all output and validate input on the server.",
+                        "Heuristic result: parameter '" + name + "' reflected the whole test "
+                        "marker (including quotes and angle brackets) in the response body. "
+                        "This is only a sign of possible cross-site scripting. Pigeon does NOT "
+                        "confirm script execution or browser rendering. Check by hand.",
+                        "Encode all output for the correct context and validate input on the server. "
+                        "Verify the finding manually in a safe test page.",
                         key="reflect-" + name,
                         status="Suspected", confidence="Medium", parameter=name,
-                        evidence="Marker '%s' reflected in the response body" % probe,
+                        evidence="Parameter '%s': marker '%s' reflected in the response body" % (name, probe),
                     )
             if self.out_of_attack_time():
                 return
@@ -970,14 +1740,24 @@ class Scanner:
                 if status is not None and body:
                     err = self._check_sql_error(body)
                     if err:
-                        self.add_finding(
-                            "sqlerror", "Possible SQL injection error", "High", url,
-                            "Parameter '" + name + "' with a single quote caused a database error: " + err,
-                            "Use parameterized queries and hide detailed database errors.",
-                            key="sql-" + name,
-                            status="Suspected", confidence="Medium", parameter=name,
-                            evidence="Database error text in response: " + err,
-                        )
+                        # Baseline request with the original value: report only
+                        # if the error text was not already present.
+                        base_status, _, _, base_body, _ = self._send_params(url, method, list(all_params))
+                        if base_status is not None and base_body is not None and \
+                                err not in base_body.lower():
+                            self.add_finding(
+                                "sqlerror", "Possible SQL injection error", "High", url,
+                                "Heuristic result: parameter '" + name + "' with an added single "
+                                "quote produced database error text ('" + err + "'), and the "
+                                "same request with the original value did not. This is only a "
+                                "sign. Pigeon does NOT confirm SQL injection, extract data or "
+                                "run blind/time-based tests. Check by hand.",
+                                "Use parameterized queries and hide detailed database errors. "
+                                "Verify the finding manually.",
+                                key="sql-" + name,
+                                status="Suspected", confidence="Medium", parameter=name,
+                                evidence="Parameter '%s': database error text after single quote: %s" % (name, err),
+                            )
             if self.out_of_attack_time():
                 return
             if self.on("redirect") and method == "GET":
@@ -1061,49 +1841,307 @@ class Scanner:
         try:
             self._test_params(*target)
         except Exception as e:
-            print("[!] Active check error on %s: %s" % (target[0], e))
+            print("[!] Active check error on %s: %s" % (redact_url(target[0]), redact_text(e)))
 
     # ------------------------------------------------------------- session
     def save_state(self, path=None):
+        """Save scan state. Credentials, cookies, sensitive headers and
+        sensitive form values are removed before writing:
+        - page cookies are not stored (list is emptied)
+        - Set-Cookie / Cookie / Authorization / Proxy-Authorization response
+          headers are dropped
+        - password and token-like form input values are blanked
+        The file still contains crawled page bodies and URLs (target data),
+        so treat it as private."""
         path = path or self.session_path
         if not path:
             return
+        pages_payload = []
+        for p in self.pages:
+            hdrs = {}
+            for k, v in dict(p.get("headers", {}) or {}).items():
+                if is_sensitive_header(str(k)):
+                    continue
+                hdrs[str(k)] = str(v)[:1000]
+            pages_payload.append({
+                "url": p.get("url"),
+                "status": p.get("status"),
+                "headers": hdrs,
+                "cookies": [],
+                "body": p.get("body", ""),
+                "final_url": p.get("final_url"),
+            })
+        forms_payload = []
+        for f in self.forms:
+            inputs = []
+            for i in f.get("inputs", []):
+                nm = i.get("name", "")
+                val = i.get("value", "")
+                if i.get("type") == "password" or _is_sensitive_name(nm):
+                    val = ""
+                inputs.append({"name": nm, "type": i.get("type", "text"),
+                               "value": val})
+            forms_payload.append({
+                "action": f.get("action", ""),
+                "method": f.get("method", "GET"),
+                "inputs": inputs,
+                "page": f.get("page"),
+                "action_url": f.get("action_url"),
+            })
         state = {
+            "pigeon_session": SESSION_MAGIC,
+            "format_version": SESSION_FORMAT_VERSION,
             "version": VERSION,
             "target": self.base_url,
             "scope": self.scope,
             "visited": sorted(self.visited),
             "queue": [[u, d] for u, d in self.queue],
-            "pages": self.pages,
-            "forms": self.forms,
+            "pages": pages_payload,
+            "forms": forms_payload,
             "findings": self.findings,
             "seen_checks": [list(k) for k in self.seen_checks],
             "tested_targets": [list(k) for k in self.tested_targets],
             "requests": self.requests_sent,
             "rejected_forms": self.rejected_forms,
         }
+        state["checksum"] = session_checksum(state)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(state, fh)
         os.replace(tmp, path)
 
     def load_state(self, path):
-        with open(path, "r", encoding="utf-8") as fh:
-            state = json.load(fh)
+        """Load a saved session as UNTRUSTED input. The schema, format
+        version, checksum, types, lengths and collection sizes are checked.
+        Every URL-bearing field that can cause a request (visited, queue,
+        pages, forms, form actions, tested targets) must be valid and inside
+        the CURRENT scan scope. Any failure raises ValueError and leaves the
+        scanner state unchanged."""
+        try:
+            size = os.path.getsize(path)
+        except OSError as e:
+            raise ValueError("cannot read session file: %s" % (e.strerror or e))
+        if size > MAX_SESSION_BYTES:
+            raise ValueError("session file is too large (limit %d bytes)" % MAX_SESSION_BYTES)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = fh.read(MAX_SESSION_BYTES + 1)
+        except (OSError, UnicodeDecodeError) as e:
+            raise ValueError("cannot read session file: %s" % e)
+        if len(raw) > MAX_SESSION_BYTES:
+            raise ValueError("session file is too large (limit %d bytes)" % MAX_SESSION_BYTES)
+        try:
+            state = json.loads(raw)
+        except Exception:
+            raise ValueError("session file is not valid JSON")
+        if not isinstance(state, dict):
+            raise ValueError("invalid session: root must be an object")
+        if state.get("pigeon_session") != SESSION_MAGIC:
+            raise ValueError("invalid session: missing or wrong format marker")
+        if state.get("format_version") != SESSION_FORMAT_VERSION:
+            raise ValueError("invalid session: unsupported format_version")
+        if state.get("version") != VERSION:
+            raise ValueError("invalid session: version %r does not match Pigeon %s" % (
+                state.get("version"), VERSION))
+        stored_sum = state.get("checksum")
+        if not isinstance(stored_sum, str) or stored_sum != session_checksum(state):
+            raise ValueError("session file checksum mismatch (file is corrupted or was edited)")
+        if not isinstance(state.get("target"), str) or not isinstance(state.get("scope"), str):
+            raise ValueError("invalid session: missing or wrong target/scope")
         if state.get("target") != self.base_url:
-            raise ValueError("session file belongs to a different target: %s" % state.get("target"))
-        self.visited = set(state.get("visited", []))
-        self.queue = deque((u, int(d)) for u, d in state.get("queue", []))
-        self.pages = list(state.get("pages", []))
-        for p in self.pages:
-            p["headers"] = p.get("headers", {})
-        self.forms = list(state.get("forms", []))
-        self.findings = list(state.get("findings", []))
-        self.seen_checks = set(tuple(k) for k in state.get("seen_checks", []))
-        self.tested_targets = set(
-            (k[0], k[1], tuple(k[2])) for k in state.get("tested_targets", []))
-        self.requests_sent = int(state.get("requests", 0))
-        self.rejected_forms = int(state.get("rejected_forms", 0))
+            raise ValueError("session file belongs to a different target: %s" %
+                             redact_url(state.get("target")))
+        if state.get("scope") != self.scope:
+            raise ValueError("session file was created for a different scope: %s" %
+                             state.get("scope"))
+        for name in ("visited", "queue", "pages", "forms", "findings",
+                     "seen_checks", "tested_targets", "requests", "rejected_forms"):
+            if name not in state:
+                raise ValueError("invalid session: missing required field %s" % name)
+
+        def bad(msg):
+            return ValueError("invalid session: " + msg)
+
+        def is_int(v):
+            return isinstance(v, int) and not isinstance(v, bool)
+
+        def check_str(v, what, max_len):
+            if not isinstance(v, str):
+                raise bad("%s must be text" % what)
+            if len(v) > max_len:
+                raise bad("%s is too long" % what)
+            if _has_control_chars(v) or any(c.isspace() for c in v):
+                raise bad("%s contains spaces or control characters" % what)
+            return v
+
+        def check_text(v, what, max_len):
+            if not isinstance(v, str):
+                raise bad("%s must be text" % what)
+            if len(v) > max_len:
+                raise bad("%s is too long" % what)
+            if any((ord(c) < 0x20 and c not in "\r\n\t") or ord(c) == 0x7f for c in v):
+                raise bad("%s contains control characters" % what)
+            return v
+
+        def check_url(v, what, scope_required=True):
+            check_str(v, what, 2048)
+            if split_url_or_none(v) is None:
+                raise bad("%s is not a valid URL" % what)
+            if scope_required and not self.in_scope(v):
+                raise bad("%s is outside the current scan scope: %s" % (what, redact_url(v)))
+            return v
+
+        def check_list(name, max_len):
+            v = state[name]
+            if not isinstance(v, list):
+                raise bad("%s must be a list" % name)
+            if len(v) > max_len:
+                raise bad("%s has too many items (limit %d)" % (name, max_len))
+            return v
+
+        visited = set()
+        for item in check_list("visited", MAX_SESSION_URLS):
+            visited.add(check_url(item, "visited URL"))
+
+        queue = deque()
+        for item in check_list("queue", MAX_SESSION_URLS):
+            if not isinstance(item, list) or len(item) != 2:
+                raise bad("queue entries must be [url, depth] pairs")
+            u = check_url(item[0], "queue URL")
+            d = item[1]
+            if not is_int(d) or d < 0 or d > 100:
+                raise bad("queue depth must be an integer between 0 and 100")
+            queue.append((u, d))
+
+        pages = []
+        for item in check_list("pages", MAX_SESSION_PAGES):
+            if not isinstance(item, dict):
+                raise bad("page entries must be objects")
+            if "url" not in item or "final_url" not in item:
+                raise bad("page entry is missing url/final_url")
+            url = check_url(item["url"], "page URL")
+            final_url = check_url(item["final_url"], "page final_url")
+            status = item.get("status")
+            if not is_int(status) or status < 100 or status > 599:
+                raise bad("page status must be an HTTP status code")
+            hdrs_raw = item.get("headers", {})
+            if not isinstance(hdrs_raw, dict) or len(hdrs_raw) > 200:
+                raise bad("page headers must be an object with at most 200 items")
+            hdrs = {}
+            for k, v in hdrs_raw.items():
+                if not isinstance(k, str) or not isinstance(v, str):
+                    raise bad("page headers must be text pairs")
+                hdrs[k[:200]] = v[:4000]
+            body = check_text(item.get("body", ""), "page body", MAX_SESSION_BODY)
+            cookies = item.get("cookies", [])
+            if not isinstance(cookies, list) or len(cookies) > 100 or \
+                    any(not isinstance(c, str) or len(c) > 2000 for c in cookies):
+                raise bad("page cookies must be a list of short strings")
+            pages.append({"url": url, "status": status, "headers": hdrs,
+                          "cookies": [], "body": body, "final_url": final_url})
+
+        forms = []
+        for item in check_list("forms", MAX_SESSION_FORMS):
+            if not isinstance(item, dict):
+                raise bad("form entries must be objects")
+            for key in ("method", "inputs", "page", "action_url"):
+                if key not in item:
+                    raise bad("form entry is missing %s" % key)
+            page = check_url(item["page"], "form page")
+            action_url = check_url(item["action_url"], "form action_url")
+            method = check_str(item["method"], "form method", 10).upper()
+            action = check_text(item.get("action", ""), "form action", 2048)
+            inputs_raw = item["inputs"]
+            if not isinstance(inputs_raw, list) or len(inputs_raw) > 200:
+                raise bad("form inputs must be a list")
+            inputs = []
+            for inp in inputs_raw:
+                if not isinstance(inp, dict):
+                    raise bad("form input must be an object")
+                nm = inp.get("name")
+                if not isinstance(nm, str) or not nm or len(nm) > 200 or _has_control_chars(nm):
+                    raise bad("form input name is invalid")
+                itype = inp.get("type", "text")
+                if not isinstance(itype, str) or len(itype) > 30 or _has_control_chars(itype):
+                    raise bad("form input type is invalid")
+                val = inp.get("value", "")
+                if not isinstance(val, str) or len(val) > 2000:
+                    raise bad("form input value is invalid")
+                if itype == "password" or _is_sensitive_name(nm):
+                    val = ""
+                inputs.append({"name": nm, "type": itype, "value": val})
+            forms.append({"action": action, "method": method, "inputs": inputs,
+                          "page": page, "action_url": action_url})
+
+        findings = []
+        for item in check_list("findings", MAX_SESSION_FINDINGS):
+            if not isinstance(item, dict):
+                raise bad("finding entries must be objects")
+            for key in ("module", "title", "severity", "status", "confidence",
+                        "url", "detail", "fix"):
+                if key not in item or not isinstance(item[key], str):
+                    raise bad("finding field %s must be text" % key)
+            if item["severity"] not in SEVERITY_ORDER:
+                raise bad("finding has an invalid severity")
+            if item["status"] not in ("Confirmed", "Suspected"):
+                raise bad("finding has an invalid status")
+            if item["confidence"] not in ("High", "Medium", "Low"):
+                raise bad("finding has an invalid confidence")
+            f_url = check_url(item["url"], "finding URL", scope_required=False)
+            limits = (("module", 60), ("title", 300), ("detail", 4000),
+                      ("fix", 4000), ("evidence", 4000))
+            for key, lim in limits:
+                val = item.get(key, "")
+                if not isinstance(val, str) or len(val) > lim:
+                    raise bad("finding field %s is invalid" % key)
+            param = item.get("parameter")
+            if param is not None and (not isinstance(param, str) or len(param) > 200):
+                raise bad("finding parameter is invalid")
+            findings.append({
+                "module": item["module"], "title": item["title"],
+                "severity": item["severity"], "status": item["status"],
+                "confidence": item["confidence"], "url": f_url,
+                "parameter": param, "evidence": item.get("evidence", ""),
+                "detail": item["detail"], "fix": item["fix"],
+            })
+
+        seen_checks = set()
+        for item in check_list("seen_checks", MAX_SESSION_CHECKS):
+            if not isinstance(item, list) or len(item) != 3 or \
+                    any(not isinstance(x, str) or len(x) > 2048 for x in item):
+                raise bad("seen_checks entries must be lists of 3 short strings")
+            seen_checks.add(tuple(item))
+
+        tested = set()
+        for item in check_list("tested_targets", MAX_SESSION_CHECKS):
+            if not isinstance(item, list) or len(item) != 3:
+                raise bad("tested_targets entries must be [method, url, params]")
+            if item[0] not in ("GET", "POST"):
+                raise bad("tested_targets method must be GET or POST")
+            t_url = check_url(item[1], "tested target URL")
+            names = item[2]
+            if not isinstance(names, list) or len(names) > 500 or \
+                    any(not isinstance(n, str) or len(n) > 200 for n in names):
+                raise bad("tested_targets params must be a list of short names")
+            tested.add((item[0], t_url, tuple(names)))
+
+        requests_sent = state["requests"]
+        rejected_forms = state["rejected_forms"]
+        if not is_int(requests_sent) or requests_sent < 0:
+            raise bad("requests must be a non-negative integer")
+        if not is_int(rejected_forms) or rejected_forms < 0:
+            raise bad("rejected_forms must be a non-negative integer")
+
+        # All checks passed: apply the validated state.
+        self.visited = visited
+        self.queue = queue
+        self.pages = pages
+        self.forms = forms
+        self.findings = findings
+        self.seen_checks = seen_checks
+        self.tested_targets = tested
+        self.requests_sent = requests_sent
+        self.rejected_forms = rejected_forms
         self.api_specs = None
 
     # --------------------------------------------------------------------- run
@@ -1129,10 +2167,12 @@ class Scanner:
 
     def _run_job(self, item):
         name, fn = item
+        if self.out_of_time():
+            return
         try:
             fn()
         except Exception as e:
-            msg = "Module %s failed: %s" % (name, e)
+            msg = "Module %s failed: %s" % (name, redact_text(e))
             with self.lock:
                 self.module_errors.append(msg)
             print("[!] " + msg)
@@ -1141,7 +2181,7 @@ class Scanner:
         self.start_time = time.time()
         if self.max_time and self.max_time > 0:
             self.deadline = time.monotonic() + self.max_time
-        print("[*] Target: " + self.base_url)
+        print("[*] Target: " + redact_url(self.base_url))
         print("[*] Scope: " + self.scope)
         print("[*] Modules: " + ", ".join(m for m in MODULE_NAMES if m in self.modules))
         print("[*] Crawling pages ...")
@@ -1172,11 +2212,19 @@ class Scanner:
                 list(ex.map(self._run_job, jobs))
         else:
             for job in jobs:
+                if self.out_of_time():
+                    break
                 self._run_job(job)
 
         self.end_time = time.time()
         if self.session_path:
             self.save_state()
+        if self.stop_reason:
+            label = ("max_time" if self.stop_reason == "max_time"
+                     else "max_attack_time")
+            print("[!] Scan stopped early: %s limit reached" % label)
+        if self.blocked_requests:
+            print("[*] Blocked requests: %d (see report)" % len(self.blocked_requests))
         print("[*] Done. Findings: %d" % len(self.findings))
         return self.summary()
 
@@ -1187,7 +2235,7 @@ class Scanner:
         return {
             "tool": TOOL_NAME,
             "version": VERSION,
-            "target": self.base_url,
+            "target": redact_url(self.base_url),
             "start_time": fmt(start),
             "end_time": fmt(end),
             "duration_seconds": round(end - start, 2),
@@ -1198,7 +2246,11 @@ class Scanner:
             "rejected_forms": self.rejected_forms,
             "requests": self.requests_sent,
             "modules": [m for m in MODULE_NAMES if m in self.modules],
-            "urls": [p["url"] for p in self.pages],
+            "urls": [redact_url(p["url"]) for p in self.pages],
+            "blocked_requests": list(self.blocked_requests),
+            "stopped_by_time": bool(self.stop_reason),
+            "stop_reason": self.stop_reason,
+            "tls_status": self.tls_status,
             "errors": list(self.module_errors),
             "findings": self.findings,
         }
@@ -1262,6 +2314,15 @@ def render_html(summary):
     if errors:
         err_html = '<div class="box error"><b>Module errors:</b><ul>%s</ul></div>' % "".join(
             "<li>%s</li>" % esc(e) for e in errors)
+    extra_html = ""
+    if summary.get("stopped_by_time"):
+        extra_html += ('<div class="box error"><b>Scan stopped early:</b> time limit reached (%s)</div>'
+                       % esc(str(summary.get("stop_reason") or "time limit")))
+    blocked = summary.get("blocked_requests", [])
+    if blocked:
+        extra_html += '<div class="box error"><b>Blocked requests:</b><ul>%s</ul></div>' % "".join(
+            "<li>%s &mdash; %s</li>" % (esc(str(b.get("url", ""))), esc(str(b.get("reason", ""))))
+            for b in blocked)
     page = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -1317,7 +2378,7 @@ details summary{cursor:pointer;color:#b9c6de}
         esc(str(summary.get("duration_seconds", ""))), esc(summary.get("version", "")),
         summary["pages"], summary["forms"], summary.get("rejected_forms", 0),
         summary["requests"], esc(", ".join(summary.get("modules", []))),
-        esc(summary_bits), err_html, "",
+        esc(summary_bits), err_html, extra_html,
         cfg_rows or "<tr><td>None</td><td></td></tr>",
         len(urls), url_list, "\n".join(rows),
     )
@@ -1343,6 +2404,16 @@ def render_text(summary):
     for k, v in summary.get("config", {}).items():
         lines.append("  %s: %s" % (k, v))
     lines.append("")
+    if summary.get("stopped_by_time"):
+        lines.append("Scan stopped early: time limit reached (%s)" %
+                     summary.get("stop_reason", "time limit"))
+    blocked = summary.get("blocked_requests", [])
+    if blocked:
+        lines.append("Blocked requests: %d" % len(blocked))
+        for b in blocked:
+            lines.append("  %s - %s" % (b.get("url", ""), b.get("reason", "")))
+    if summary.get("stopped_by_time") or blocked:
+        lines.append("")
     if not summary["findings"]:
         lines.append("No findings.")
     for i, f in enumerate(sorted_findings(summary), 1):
@@ -1406,6 +2477,14 @@ def render_md(summary):
         lines.append("- " + u)
     if not summary.get("urls"):
         lines.append("- None")
+    if summary.get("stopped_by_time"):
+        lines += ["", "Scan stopped early: time limit reached (%s)" %
+                  summary.get("stop_reason", "time limit")]
+    blocked = summary.get("blocked_requests", [])
+    if blocked:
+        lines += ["", "## Blocked requests", ""]
+        for b in blocked:
+            lines.append("- %s - %s" % (b.get("url", ""), b.get("reason", "")))
     lines += ["", "## Findings", ""]
     if not findings:
         lines.append("No findings.")
@@ -1495,8 +2574,16 @@ class Tee:
 # ---------------------------------------------------------------------------
 
 def is_local(url):
-    host = urllib.parse.urlparse(url).hostname or ""
-    return host in ("localhost", "127.0.0.1", "::1")
+    parts = split_url_or_none(url)
+    if parts is None:
+        return False
+    host = parts["host"]
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def build_parser():
@@ -1597,13 +2684,37 @@ def main(argv=None):
     if not args.url:
         parser.error("the following arguments are required: -u/--url")
 
-    url = strip_fragment(args.url.strip())
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        print("Error: URL must start with http:// or https://")
+    def fail(msg):
+        print("Error: " + msg)
         return 2
 
-    if args.level == 1 and args.level != 2 and not args.passive_only:
+    if args.timeout <= 0 or args.timeout > 3600:
+        return fail("--timeout must be greater than 0 and at most 3600 seconds")
+    if args.delay < 0 or args.delay > 3600:
+        return fail("--delay must be between 0 and 3600 seconds")
+    if args.max_time < 0:
+        return fail("--max-time must be 0 or more seconds")
+    if args.max_attack_time < 0:
+        return fail("--max-attack-time must be 0 or more seconds")
+    if args.max_pages < 1:
+        return fail("--max-pages must be 1 or more")
+    if args.depth < 0:
+        return fail("--depth must be 0 or more")
+    if args.max_links_per_page < 0:
+        return fail("--max-links-per-page must be 0 or more")
+    if args.max_params < 1:
+        return fail("--max-params must be 1 or more")
+    if args.max_files_per_dir < 1:
+        return fail("--max-files-per-dir must be 1 or more")
+    if args.concurrency < 1 or args.concurrency > 32:
+        return fail("--concurrency must be between 1 and 32")
+
+    try:
+        url = validate_target_url(args.url.strip())
+    except ValueError as e:
+        return fail(str(e))
+
+    if args.level == 1:
         args.passive_only = True
 
     if args.modules.strip().lower() == "all":
@@ -1622,10 +2733,16 @@ def main(argv=None):
         print("If you have permission, run again with --authorized")
         return 2
 
-    if args.proxy and args.proxy.lower().startswith("socks"):
-        print("Error: SOCKS proxy needs the PySocks package (not installed). "
-              "HTTP/HTTPS proxies work without extra packages.")
-        return 2
+    proxy = None
+    if args.proxy:
+        if args.proxy.lower().startswith("socks"):
+            print("Error: SOCKS proxy needs the PySocks package (not installed). "
+                  "HTTP/HTTPS proxies work without extra packages.")
+            return 2
+        try:
+            proxy = validate_proxy(args.proxy)
+        except ValueError as e:
+            return fail(str(e))
 
     if args.resume and not os.path.isfile(args.resume):
         print("Error: session file not found: " + args.resume)
@@ -1633,15 +2750,26 @@ def main(argv=None):
 
     custom_headers = {}
     for h in args.header:
-        if ":" in h:
-            k, v = h.split(":", 1)
-            custom_headers[k.strip()] = v.strip()
+        if ":" not in h:
+            return fail("invalid header (expected 'Name: value'): " + redact_text(h))
+        k, v = h.split(":", 1)
+        try:
+            nk, nv = validate_header(k, v)
+        except ValueError as e:
+            return fail(str(e))
+        custom_headers[nk] = nv
     if args.user_agent:
-        custom_headers["User-Agent"] = args.user_agent
+        try:
+            _, ua = validate_header("User-Agent", args.user_agent)
+        except ValueError as e:
+            return fail(str(e))
+        custom_headers["User-Agent"] = ua
 
     digest_auth = None
     auth_mode = "none"
     if args.auth_user is not None:
+        if _has_control_chars(args.auth_user) or _has_control_chars(args.auth_password or ""):
+            return fail("auth user/password must not contain control characters")
         auth_mode = args.auth_type
         if args.auth_type == "basic":
             pair = args.auth_user + ":" + (args.auth_password or "")
@@ -1658,10 +2786,14 @@ def main(argv=None):
             print("Error: could not read cookie file: %s" % e)
             return 2
         cookie = (cookie + "; " if cookie else "") + from_file
+    try:
+        cookie = validate_cookie_string(cookie) or ""
+    except ValueError as e:
+        return fail("invalid cookie: " + str(e))
 
     session_path = args.session or args.resume
     config = {
-        "url": url,
+        "url": redact_url(url),
         "scope": args.scope,
         "level": args.level,
         "passive_only": bool(args.passive_only),
@@ -1682,7 +2814,7 @@ def main(argv=None):
         "proxy": bool(args.proxy),
         "ssl_verify": not args.insecure,
         "swagger": bool(args.swagger),
-        "start_urls": list(args.start),
+        "start_urls": [redact_url(u) for u in args.start],
         "excludes": list(args.exclude),
         "include_params": list(args.params),
         "skip_params": list(args.skip),
@@ -1692,23 +2824,26 @@ def main(argv=None):
     if args.log:
         sys.stdout = Tee(args.log)
 
-    scanner = Scanner(url, use_active=not args.passive_only, modules=modules,
-                      max_pages=args.max_pages, delay=args.delay, verbose=args.verbose,
-                      scope=args.scope, excludes=args.exclude, extra_starts=args.start,
-                      depth=args.depth, timeout=args.timeout, headers=custom_headers,
-                      cookie=cookie or None, skip_params=args.skip,
-                      remove_params=args.remove, max_links_per_page=args.max_links_per_page,
-                      max_params=args.max_params, max_files_per_dir=args.max_files_per_dir,
-                      include_params=args.params, insecure=args.insecure, proxy=args.proxy,
-                      digest_auth=digest_auth, concurrency=args.concurrency,
-                      max_time=args.max_time, max_attack_time=args.max_attack_time,
-                      use_swagger=args.swagger, session_path=session_path, config=config)
+    try:
+        scanner = Scanner(url, use_active=not args.passive_only, modules=modules,
+                          max_pages=args.max_pages, delay=args.delay, verbose=args.verbose,
+                          scope=args.scope, excludes=args.exclude, extra_starts=args.start,
+                          depth=args.depth, timeout=args.timeout, headers=custom_headers,
+                          cookie=cookie or None, skip_params=args.skip,
+                          remove_params=args.remove, max_links_per_page=args.max_links_per_page,
+                          max_params=args.max_params, max_files_per_dir=args.max_files_per_dir,
+                          include_params=args.params, insecure=args.insecure, proxy=proxy,
+                          digest_auth=digest_auth, concurrency=args.concurrency,
+                          max_time=args.max_time, max_attack_time=args.max_attack_time,
+                          use_swagger=args.swagger, session_path=session_path, config=config)
+    except ValueError as e:
+        return fail(str(e))
 
     if args.resume:
         try:
             scanner.load_state(args.resume)
         except Exception as e:
-            print("Error: could not resume session: %s" % e)
+            print("Error: could not resume session: %s" % redact_text(e))
             return 2
         print("[*] Resumed session: " + args.resume)
 

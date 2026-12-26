@@ -4,8 +4,12 @@
 All security tests run against a local test server on 127.0.0.1 only.
 """
 
+import itertools
 import json
 import os
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -15,6 +19,7 @@ import unittest
 import urllib.parse
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -100,6 +105,50 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(302, "", extra={"Location": "/"})
         elif path == "/dir/":
             self._send(200, "<html><body><h1>Index of /</h1><a href='a.txt'>a.txt</a></body></html>")
+        elif path == "/app/":
+            self._send(200, "<html><body><a href='/app/page'>app page</a>"
+                            "<a href='/other'>outside</a></body></html>")
+        elif path == "/app/page":
+            self._send(200, "<html><body>app page</body></html>")
+        elif path == "/landing":
+            self._send(200, "<html><body>landed</body></html>")
+        elif path == "/redir-target":
+            self._send(200, "<html><body>should not be reached</body></html>")
+        elif path == "/redir-same":
+            self._send(302, "", extra={"Location": "/page2"})
+        elif path == "/redir-external":
+            self._send(302, "", extra={"Location": "http://example.org/"})
+        elif path == "/redir-chain-out":
+            self._send(302, "", extra={"Location": "/redir-external"})
+        elif path == "/redir-localhost":
+            self._send(302, "", extra={
+                "Location": "http://localhost:%d/redir-target" % self.server.server_address[1]})
+        elif path == "/redir-private":
+            self._send(302, "", extra={"Location": "http://10.0.0.1/redir-target"})
+        elif path == "/redir-linklocal":
+            self._send(302, "", extra={"Location": "http://169.254.169.254/latest/meta-data/"})
+        elif path == "/redir-loop":
+            self._send(302, "", extra={"Location": "/redir-loop"})
+        elif path == "/redir-a":
+            self._send(302, "", extra={"Location": "/redir-b"})
+        elif path == "/redir-b":
+            self._send(302, "", extra={"Location": "/redir-a"})
+        elif path == "/redir-chain1":
+            self._send(302, "", extra={"Location": "/redir-chain2"})
+        elif path == "/redir-chain2":
+            self._send(302, "", extra={"Location": "/page2"})
+        elif path == "/redir-cross":
+            to = (qs.get("to") or ["/"])[0].replace("\r", "").replace("\n", "")
+            self._send(302, "", extra={"Location": to})
+        elif path.startswith("/redir-hop/"):
+            try:
+                n = int(path.rsplit("/", 1)[1])
+            except ValueError:
+                n = 99
+            if n < 20:
+                self._send(302, "", extra={"Location": "/redir-hop/%d" % (n + 1)})
+            else:
+                self._send(200, "<html><body>done</body></html>")
         elif path == "/.env":
             self._send(200, "SECRET_KEY=abc\nDEBUG=1\n", "text/plain")
         elif path == "/.git/HEAD":
@@ -441,6 +490,493 @@ class PigeonTestCase(unittest.TestCase):
         urls = [p["url"] for p in sc.pages]
         self.assertIn(self.base + "api/user", urls)
 
+    # ------------------------------------------------- A: redirect safety
+    def test_redirect_same_origin_followed(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status, _, _, body, final = sc.request(self.base + "redir-same")
+        self.assertEqual(status, 200)
+        self.assertIn("Page 2", body)
+        self.assertEqual(final, self.base + "page2")
+        self.assertEqual(sc.blocked_requests, [])
+
+    def test_redirect_external_out_of_scope_blocked(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status, _, _, _, _ = sc.request(self.base + "redir-external")
+        self.assertIsNone(status)
+        self.assertEqual(len(sc.blocked_requests), 1)
+        self.assertIn("scope", sc.blocked_requests[0]["reason"])
+        paths = [r["path"] for r in self.server.requests]
+        self.assertEqual(paths, ["/redir-external"])
+
+    def test_redirect_to_localhost_literal_blocked(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status, _, _, _, _ = sc.request(self.base + "redir-localhost")
+        self.assertIsNone(status)
+        self.assertEqual(len(sc.blocked_requests), 1)
+        paths = [r["path"] for r in self.server.requests]
+        self.assertEqual(paths, ["/redir-localhost"])
+
+    def test_redirect_to_private_ip_blocked(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status, _, _, _, _ = sc.request(self.base + "redir-private")
+        self.assertIsNone(status)
+        self.assertEqual(len(sc.blocked_requests), 1)
+        self.assertTrue("scope" in sc.blocked_requests[0]["reason"] or
+                        "non-public" in sc.blocked_requests[0]["reason"])
+
+    def test_redirect_to_link_local_blocked(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status, _, _, _, _ = sc.request(self.base + "redir-linklocal")
+        self.assertIsNone(status)
+        self.assertTrue(sc.blocked_requests)
+        paths = [r["path"] for r in self.server.requests]
+        self.assertEqual(paths, ["/redir-linklocal"])
+
+    def test_redirect_chain_same_origin_followed(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status, _, _, body, final = sc.request(self.base + "redir-chain1")
+        self.assertEqual(status, 200)
+        self.assertIn("Page 2", body)
+        self.assertEqual(final, self.base + "page2")
+        paths = [r["path"] for r in self.server.requests]
+        self.assertEqual(paths, ["/redir-chain1", "/redir-chain2", "/page2"])
+
+    def test_redirect_chain_into_out_of_scope_blocked(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status, _, _, _, _ = sc.request(self.base + "redir-chain-out")
+        self.assertIsNone(status)
+        self.assertTrue(sc.blocked_requests)
+        self.assertIn("scope", sc.blocked_requests[0]["reason"])
+        paths = [r["path"] for r in self.server.requests]
+        self.assertEqual(paths, ["/redir-chain-out", "/redir-external"])
+
+    def test_redirect_loop_blocked(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status, _, _, _, _ = sc.request(self.base + "redir-loop")
+        self.assertIsNone(status)
+        self.assertIn("loop", sc.blocked_requests[0]["reason"])
+        self.assertEqual(len(self.server.requests), 1)
+        sc2 = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status2, _, _, _, _ = sc2.request(self.base + "redir-a")
+        self.assertIsNone(status2)
+        self.assertIn("loop", sc2.blocked_requests[0]["reason"])
+        self.assertEqual(len(self.server.requests), 3)
+
+    def test_redirect_chain_too_long_blocked(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        status, _, _, _, _ = sc.request(self.base + "redir-hop/0")
+        self.assertIsNone(status)
+        self.assertIn("too many redirects", sc.blocked_requests[0]["reason"])
+        self.assertEqual(len(self.server.requests), 6)
+
+    def test_cross_origin_redirect_strips_credentials(self):
+        other = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        other.lock = threading.Lock()
+        other.requests = []
+        th = threading.Thread(target=other.serve_forever, daemon=True)
+        th.start()
+        try:
+            target = "http://127.0.0.1:%d/landing" % other.server_address[1]
+            sc = pigeon.Scanner(self.base, modules=["headers"], delay=0, scope="domain",
+                                headers={"Authorization": "Basic dXNlcjpwYXNz",
+                                         "X-Api-Key": "secret-key-1"},
+                                cookie="session=xyz")
+            status, _, _, body, _ = sc.request(
+                self.base + "redir-cross?to=" + urllib.parse.quote(target, safe=""))
+            self.assertEqual(status, 200)
+            self.assertIn("landed", body)
+            self.assertEqual(sc.blocked_requests, [])
+            self.assertEqual(len(other.requests), 1)
+            first = self.server.requests[0]["headers"]
+            self.assertIn("authorization", first)
+            self.assertIn("cookie", first)
+            got = other.requests[0]["headers"]
+            self.assertNotIn("authorization", got)
+            self.assertNotIn("cookie", got)
+            self.assertNotIn("x-api-key", got)
+        finally:
+            other.shutdown()
+            other.server_close()
+
+    def test_same_origin_redirect_keeps_credentials(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0,
+                            headers={"Authorization": "Basic dXNlcjpwYXNz"},
+                            cookie="session=xyz")
+        status, _, _, body, _ = sc.request(self.base + "redir-cross?to=/cookie")
+        self.assertEqual(status, 200)
+        self.assertIn("session=xyz", body)
+        cookie_req = [r for r in self.server.requests if r["path"] == "/cookie"][0]
+        self.assertIn("authorization", cookie_req["headers"])
+
+    # ---------------------------------------------------- C/D: scope fixes
+    def test_folder_scope_no_root_widening(self):
+        sc = pigeon.Scanner("http://127.0.0.1:8000/app/", scope="folder")
+        self.assertTrue(sc.in_scope("http://127.0.0.1:8000/app/"))
+        self.assertTrue(sc.in_scope("http://127.0.0.1:8000/app/page"))
+        self.assertTrue(sc.in_scope("http://127.0.0.1:8000/app//page"))
+        self.assertTrue(sc.in_scope("http://127.0.0.1:8000/app/./page"))
+        self.assertFalse(sc.in_scope("http://127.0.0.1:8000/application/"))
+        self.assertFalse(sc.in_scope("http://127.0.0.1:8000/"))
+        self.assertFalse(sc.in_scope("http://127.0.0.1:8000/app/../admin"))
+        self.assertFalse(sc.in_scope("http://127.0.0.1:8000/app/%2e%2e/admin"))
+        self.assertFalse(sc.in_scope("http://127.0.0.1:8000/app/%252e%252e/admin"))
+        self.assertFalse(sc.in_scope("http://127.0.0.1:8000/app/..%2fadmin"))
+        self.assertFalse(sc.in_scope("http://127.0.0.1:8000/app/%2e%2e%2fadmin"))
+        root = pigeon.Scanner("http://127.0.0.1:8000/", scope="folder")
+        self.assertTrue(root.in_scope("http://127.0.0.1:8000/"))
+        self.assertTrue(root.in_scope("http://127.0.0.1:8000/anything"))
+        no_slash = pigeon.Scanner("http://127.0.0.1:8000/app", scope="folder")
+        self.assertTrue(no_slash.in_scope("http://127.0.0.1:8000/app"))
+        self.assertTrue(no_slash.in_scope("http://127.0.0.1:8000/app/x"))
+        self.assertFalse(no_slash.in_scope("http://127.0.0.1:8000/other"))
+
+    def test_robots_folder_scope_does_not_request_root(self):
+        sc = pigeon.Scanner(self.base + "app/", modules=["robots"], delay=0, max_pages=5)
+        sc.run()
+        paths = [r["path"] for r in self.server.requests]
+        self.assertIn("/app/", paths)
+        self.assertNotIn("/robots.txt", paths)
+
+    def test_robots_root_scope_requests_it(self):
+        sc = pigeon.Scanner(self.base, modules=["robots"], delay=0, max_pages=1)
+        sc.run()
+        paths = [r["path"] for r in self.server.requests]
+        self.assertIn("/robots.txt", paths)
+
+    # ------------------------------------------------- E: domain scope
+    def test_domain_scope_public_suffix(self):
+        sc = pigeon.Scanner("http://example.co.uk/", scope="domain")
+        self.assertTrue(sc.in_scope("http://example.co.uk/a"))
+        self.assertTrue(sc.in_scope("http://sub.example.co.uk/a"))
+        self.assertFalse(sc.in_scope("http://another.co.uk/a"))
+        self.assertFalse(sc.in_scope("http://co.uk/a"))
+        self.assertFalse(sc.in_scope("http://evil-example.co.uk/a"))
+        sc2 = pigeon.Scanner("http://example.com/", scope="domain")
+        self.assertTrue(sc2.in_scope("http://example.com/a"))
+        self.assertTrue(sc2.in_scope("http://sub.example.com/a"))
+        self.assertFalse(sc2.in_scope("http://example.org/a"))
+        self.assertFalse(sc2.in_scope("http://notexample.com/a"))
+        sc3 = pigeon.Scanner("http://www.example.unknownzz/", scope="domain")
+        self.assertTrue(sc3.in_scope("http://www.example.unknownzz/a"))
+        self.assertTrue(sc3.in_scope("http://api.example.unknownzz/a"))
+        self.assertTrue(sc3.in_scope("http://example.unknownzz/a"))
+        self.assertFalse(sc3.in_scope("http://other.test/a"))
+        sc4 = pigeon.Scanner("http://www.example.zz/", scope="domain")
+        # Unknown two-letter TLD: conservative, no widening to sibling hosts.
+        self.assertTrue(sc4.in_scope("http://www.example.zz/a"))
+        self.assertTrue(sc4.in_scope("http://sub.www.example.zz/a"))
+        self.assertFalse(sc4.in_scope("http://api.example.zz/a"))
+        self.assertFalse(sc4.in_scope("http://example.zz/a"))
+
+    def test_idna_hostname_normalization(self):
+        sc = pigeon.Scanner("http://bücher.example/", scope="domain")
+        self.assertEqual(sc.base_hostname, "xn--bcher-kva.example")
+        self.assertTrue(sc.in_scope("http://xn--bcher-kva.example/a"))
+        self.assertTrue(sc.in_scope("http://sub.xn--bcher-kva.example/a"))
+        self.assertTrue(sc.in_scope("http://bücher.example/a"))
+        self.assertFalse(sc.in_scope("http://other.example/a"))
+
+    # ------------------------------------------------------- B: sessions
+    def make_session(self, td, **kwargs):
+        sp = os.path.join(td, "state.json")
+        kwargs.setdefault("modules", ["headers", "reflection"])
+        kwargs.setdefault("delay", 0)
+        kwargs.setdefault("max_pages", 15)
+        sc = pigeon.Scanner(self.base, session_path=sp, **kwargs)
+        sc.run()
+        return sc, sp
+
+    def read_json(self, path):
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def rewrite_session(self, sp, state):
+        state["checksum"] = pigeon.session_checksum(state)
+        with open(sp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+
+    def assert_bad_session(self, sp, word):
+        bad = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+        with self.assertRaises(ValueError) as cm:
+            bad.load_state(sp)
+        self.assertIn(word, str(cm.exception))
+        self.assertEqual(bad.pages, [])
+        self.assertEqual(len(bad.queue), 0)
+        self.assertEqual(bad.findings, [])
+
+    def test_session_rejects_external_queue_url(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, sp = self.make_session(td)
+            state = self.read_json(sp)
+            state["queue"].append(["http://evil.example/x", 0])
+            self.rewrite_session(sp, state)
+            self.assert_bad_session(sp, "scope")
+
+    def test_session_rejects_localhost_and_private_queue_urls(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, sp = self.make_session(td)
+            original = self.read_json(sp)
+            for bad_url in ("http://localhost:%d/x" % self.port,
+                            "http://10.0.0.1/x", "http://169.254.169.254/latest/meta-data/"):
+                with self.subTest(url=bad_url):
+                    state = json.loads(json.dumps(original))
+                    state["queue"].append([bad_url, 0])
+                    self.rewrite_session(sp, state)
+                    self.assert_bad_session(sp, "scope")
+
+    def test_session_rejects_out_of_scope_form_action(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, sp = self.make_session(td)
+            state = self.read_json(sp)
+            state["forms"][0]["action_url"] = "https://evil.example/collect"
+            self.rewrite_session(sp, state)
+            self.assert_bad_session(sp, "scope")
+
+    def test_session_rejects_page_final_url_out_of_scope(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, sp = self.make_session(td)
+            state = self.read_json(sp)
+            state["pages"][0]["final_url"] = "http://localhost:%d/" % self.port
+            self.rewrite_session(sp, state)
+            self.assert_bad_session(sp, "scope")
+
+    def test_session_rejects_malformed_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, "bad.json")
+            with open(sp, "w", encoding="utf-8") as fh:
+                fh.write("{not json")
+            self.assert_bad_session(sp, "not valid JSON")
+
+    def test_session_rejects_missing_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, sp = self.make_session(td)
+            original = self.read_json(sp)
+            for field in ("queue", "pages", "forms", "target", "scope",
+                          "pigeon_session", "format_version", "version"):
+                with self.subTest(field=field):
+                    state = json.loads(json.dumps(original))
+                    state.pop(field, None)
+                    self.rewrite_session(sp, state)
+                    bad = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+                    with self.assertRaises(ValueError):
+                        bad.load_state(sp)
+
+    def test_session_rejects_unexpected_types(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, sp = self.make_session(td)
+            original = self.read_json(sp)
+            mutations = [
+                ("queue", "not-a-list"),
+                ("visited", {"a": 1}),
+                ("pages", "nope"),
+                ("forms", ["not-an-object"]),
+                ("findings", [{"module": 1}]),
+                ("seen_checks", ["abc"]),
+                ("tested_targets", [["GET", 123, []]]),
+                ("requests", "many"),
+                ("rejected_forms", -1),
+                ("version", 3.0),
+            ]
+            for field, value in mutations:
+                with self.subTest(field=field):
+                    state = json.loads(json.dumps(original))
+                    state[field] = value
+                    self.rewrite_session(sp, state)
+                    bad = pigeon.Scanner(self.base, modules=["headers"], delay=0)
+                    with self.assertRaises(ValueError):
+                        bad.load_state(sp)
+
+    def test_session_rejects_oversized_file_and_collections(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, sp = self.make_session(td)
+            state = self.read_json(sp)
+            with mock.patch.object(pigeon, "MAX_SESSION_BYTES", 50):
+                self.assert_bad_session(sp, "too large")
+            state["queue"] = state["queue"] + [
+                [self.base + "x", 0]] * (pigeon.MAX_SESSION_URLS + 1)
+            self.rewrite_session(sp, state)
+            self.assert_bad_session(sp, "too many items")
+
+    def test_session_rejects_different_scope_or_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, sp = self.make_session(td)
+            sc = pigeon.Scanner(self.base, modules=["headers"], delay=0, scope="subdomain")
+            with self.assertRaises(ValueError) as cm:
+                sc.load_state(sp)
+            self.assertIn("different scope", str(cm.exception))
+            sc2 = pigeon.Scanner("http://127.0.0.1:9/", modules=["headers"], delay=0)
+            with self.assertRaises(ValueError) as cm2:
+                sc2.load_state(sp)
+            self.assertIn("different target", str(cm2.exception))
+
+    def test_session_detects_checksum_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, sp = self.make_session(td)
+            state = self.read_json(sp)
+            state["queue"].append([self.base + "tampered", 0])
+            with open(sp, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            self.assert_bad_session(sp, "checksum")
+
+    def test_session_contains_no_credentials_or_cookies(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = os.path.join(td, "state.json")
+            sc = pigeon.Scanner(self.base, modules=["headers", "cookies"], delay=0,
+                                max_pages=5, session_path=sp,
+                                headers={"Authorization": "Basic dXNlcjpwYXNz"},
+                                cookie="session=xyz")
+            sc.run()
+            with open(sp, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+            self.assertNotIn("dXNlcjpwYXNz", raw)
+            self.assertNotIn("session=xyz", raw)
+            self.assertNotIn("abc123", raw)
+            self.assertNotIn("Set-Cookie:", raw)
+            self.assertNotIn("sid=", raw)
+            self.assertNotIn("Authorization", raw)
+
+    # ------------------------------------------------------- G: time limits
+    def test_max_time_stops_scan_and_reports(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0.08,
+                            max_pages=15, max_time=0.2)
+        summary = sc.run()
+        self.assertTrue(summary["stopped_by_time"])
+        self.assertEqual(summary["stop_reason"], "max_time")
+        self.assertGreaterEqual(summary["pages"], 1)
+        self.assertLess(summary["pages"], 15)
+
+    def test_passive_checks_respect_deadline(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0, max_pages=2)
+        sc.crawl()
+        self.assertTrue(sc.pages)
+        sc.deadline = time.monotonic() - 1
+        sc.check_headers()
+        self.assertEqual(sc.findings, [])
+        self.assertEqual(sc.stop_reason, "max_time")
+        summary = sc.run()
+        self.assertTrue(summary["stopped_by_time"])
+        self.assertEqual(summary["findings"], [])
+
+    def test_max_attack_time_skips_active_checks(self):
+        sc = pigeon.Scanner(self.base, modules=["headers", "reflection"], delay=0,
+                            max_pages=8, max_attack_time=1)
+        # Deterministic clock: each call advances 10 seconds, so the 1 second
+        # active-check deadline is clearly expired when active checks start.
+        clock = itertools.count(1000.0, 10.0)
+        with mock.patch.object(pigeon.time, "monotonic", side_effect=lambda: next(clock)):
+            summary = sc.run()
+        self.assertTrue(summary["stopped_by_time"])
+        self.assertEqual(summary["stop_reason"], "max_attack_time")
+        self.assertFalse([f for f in summary["findings"] if f["module"] == "reflection"])
+        self.assertTrue([f for f in summary["findings"] if f["module"] == "headers"])
+        marker_requests = [r for r in self.server.requests if "pgn" in r["path"]]
+        self.assertEqual(marker_requests, [])
+
+    # ------------------------------------------------------- H: TLS visible
+    def test_tls_proxy_skip_is_visible(self):
+        sc = pigeon.Scanner("https://scan.example.com/", modules=["tls"], delay=0,
+                            proxy="http://127.0.0.1:8080")
+        self.assertIsNone(sc.check_tls())
+        self.assertTrue(any("proxy" in e for e in sc.module_errors))
+        self.assertEqual(sc.findings, [])
+        self.assertIn("skipped", sc.tls_status or "")
+
+    def test_tls_connection_failure_is_visible(self):
+        sc = pigeon.Scanner("https://127.0.0.1:1/", modules=["tls"], delay=0, timeout=0.3)
+        self.assertIsNone(sc.check_tls())
+        self.assertTrue(any(e.startswith("tls:") for e in sc.module_errors))
+        self.assertFalse(any(f["title"].startswith("Old TLS") for f in sc.findings))
+
+    # ------------------------------------------------- K: redaction
+    def test_redaction_helpers(self):
+        u = "http://example.com/a?q=1&token=SECRET123&sessionid=abc"
+        r = pigeon.redact_url(u)
+        self.assertNotIn("SECRET123", r)
+        self.assertIn("token=***", r)
+        self.assertIn("q=1", r)
+        self.assertNotIn("sessionid=abc", r)
+        self.assertEqual(pigeon.redact_url("http://example.com/a?q=1"),
+                         "http://example.com/a?q=1")
+        t = pigeon.redact_text("failed at http://x/a?token=SECRET123 password=hunter2")
+        self.assertNotIn("SECRET123", t)
+        self.assertNotIn("hunter2", t)
+
+    def test_verbose_and_reports_redact_tokens(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "r.json")
+            log = os.path.join(td, "l.log")
+            target = self.base + "page2?token=TOPSECRET99&id=5"
+            r = self.run_cli("-u", target, "-m", "headers", "--scope", "url",
+                             "--level", "1", "--delay", "0", "-v",
+                             "-f", "json", "-o", out, "--log", log)
+            self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+            with open(out, "r", encoding="utf-8") as fh:
+                report = fh.read()
+            with open(log, "r", encoding="utf-8") as fh:
+                logtext = fh.read()
+            self.assertNotIn("TOPSECRET99", r.stdout + r.stderr)
+            self.assertNotIn("TOPSECRET99", report)
+            self.assertNotIn("TOPSECRET99", logtext)
+            self.assertIn("token=***", logtext)
+
+    def test_cookie_value_not_in_report(self):
+        _, summary = self.scan(modules=["cookies"])
+        raw = pigeon.render_json(summary)
+        self.assertNotIn("abc123", raw)
+        self.assertTrue(any("Cookie" in f["title"] for f in summary["findings"]))
+
+    # ------------------------------------------------------- L: CLI checks
+    def test_cli_numeric_and_url_validation(self):
+        bad_cases = [
+            (["-u", self.base, "-t", "0"], "timeout"),
+            (["-u", self.base, "-t", "-1"], "timeout"),
+            (["-u", self.base, "--delay", "-1"], "delay"),
+            (["-u", self.base, "--concurrency", "0"], "concurrency"),
+            (["-u", self.base, "--concurrency", "99"], "concurrency"),
+            (["-u", self.base, "--max-pages", "0"], "max-pages"),
+            (["-u", self.base, "--max-params", "0"], "max-params"),
+            (["-u", self.base, "--max-files-per-dir", "0"], "max-files-per-dir"),
+            (["-u", self.base, "--max-time", "-1"], "max-time"),
+            (["-u", self.base, "--max-attack-time", "-1"], "max-attack-time"),
+            (["-u", self.base, "--max-links-per-page", "-1"], "max-links-per-page"),
+            (["-u", self.base, "--depth", "-1"], "depth"),
+            (["-u", "http://127.0.0.1:99999/"], "port"),
+            (["-u", "http://127.0.0.1:abc/"], "port"),
+            (["-u", "http://user:pass@127.0.0.1:8000/"], "userinfo"),
+            (["-u", "http://127.0.0.1:8000/a b"], "url"),
+            (["-u", self.base, "-H", "BadHeader"], "header"),
+            (["-u", self.base, "-H", "X-Test: a\nInjected: 1"], "header"),
+            (["-u", self.base, "-C", "a=b\nInjected: 1"], "cookie"),
+            (["-u", self.base, "--proxy", "127.0.0.1:8080"], "proxy"),
+            (["-u", self.base, "--proxy", "http://127.0.0.1:notaport"], "proxy"),
+            (["-u", self.base, "--scope", "galaxy"], "scope"),
+        ]
+        for args, word in bad_cases:
+            with self.subTest(args=args):
+                r = self.run_cli(*args)
+                self.assertEqual(r.returncode, 2, msg=r.stdout + r.stderr)
+                self.assertIn(word, (r.stdout + r.stderr).lower())
+
+    def test_cli_invalid_cookie_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "c.json")
+            for content in ('{"a": "b\\nInjected: 1"}', '["not-an-object"]',
+                            '{"a": {"nested": 1}}', '{not-json'):
+                with self.subTest(content=content):
+                    with open(p, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                    r = self.run_cli("-u", self.base, "--cookie-file", p, "--delay", "0",
+                                     "--passive-only", "-m", "headers")
+                    self.assertEqual(r.returncode, 2, msg=content + r.stdout + r.stderr)
+                    self.assertIn("cookie", (r.stdout + r.stderr).lower())
+
+    def test_cli_accepts_ipv6_loopback_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "r.json")
+            r = self.run_cli("-u", "http://[::1]:1/", "-m", "headers", "--delay", "0",
+                             "-t", "0.3", "--passive-only", "-f", "json", "-o", out)
+            self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+
     # ---------------------------------------------------------------- CLI
     def run_cli(self, *args):
         return subprocess.run([sys.executable, os.path.join(ROOT, "pigeon.py")] + list(args),
@@ -491,6 +1027,181 @@ class PigeonTestCase(unittest.TestCase):
             self.assertIn("Pigeon", html_text)
             self.assertNotIn("Open redirect", html_text)
             self.assertIn("Scan configuration", html_text)
+
+
+class MockedDnsTests(unittest.TestCase):
+    """Redirect/IP gate tests with mocked DNS. No real network traffic."""
+
+    TABLE = {
+        "scan.example.com": "93.184.216.34",
+        "internal.example.com": "10.5.5.5",
+        "link.example.com": "169.254.169.254",
+        "local.example.com": "127.0.0.1",
+        "rebind.example.com": "10.9.9.9",
+        "example.org": "93.184.216.35",
+    }
+
+    def fake_getaddrinfo(self, host, port, *args, **kwargs):
+        ip = self.TABLE.get(host, "93.184.216.34")
+        fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        return [(fam, socket.SOCK_STREAM, 6, "", (ip, port or 80))]
+
+    def run_redirect(self, location, base="http://scan.example.com/",
+                     base_path="start", scope="domain"):
+        calls = []
+
+        def fake_http(url, method="GET", data=None, timeout=10, headers=None, opener=None):
+            calls.append({"url": url,
+                          "pin": getattr(pigeon._pin_state, "ip", None),
+                          "headers": headers or {}})
+            return 302, {"Location": location}, [], "", url
+
+        sc = pigeon.Scanner(base, modules=["headers"], delay=0, scope=scope)
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=self.fake_getaddrinfo), \
+                mock.patch("pigeon.http_request", side_effect=fake_http):
+            result = sc.request(base + base_path)
+        return sc, result, calls
+
+    def test_dns_pin_public_address(self):
+        calls = []
+
+        def fake_http(url, method="GET", data=None, timeout=10, headers=None, opener=None):
+            calls.append(getattr(pigeon._pin_state, "ip", None))
+            return 200, {}, [], "<html>ok</html>", url
+
+        sc = pigeon.Scanner("http://scan.example.com/", modules=["headers"], delay=0,
+                            scope="domain")
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=self.fake_getaddrinfo), \
+                mock.patch("pigeon.http_request", side_effect=fake_http):
+            status = sc.request("http://scan.example.com/page")[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, ["93.184.216.34"])
+        self.assertEqual(sc.blocked_requests, [])
+
+    def test_redirect_to_private_ip_blocked(self):
+        sc, result, calls = self.run_redirect("http://internal.example.com/secret")
+        self.assertIsNone(result[0])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["pin"], "93.184.216.34")
+        self.assertIn("blocked non-public address 10.5.5.5", sc.blocked_requests[0]["reason"])
+
+    def test_redirect_to_link_local_blocked(self):
+        sc, result, calls = self.run_redirect("http://link.example.com/")
+        self.assertIsNone(result[0])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("169.254.169.254", sc.blocked_requests[0]["reason"])
+
+    def test_redirect_to_loopback_hostname_blocked(self):
+        sc, result, calls = self.run_redirect("http://local.example.com/")
+        self.assertIsNone(result[0])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("127.0.0.1", sc.blocked_requests[0]["reason"])
+
+    def test_redirect_dns_rebinding_private_blocked(self):
+        sc, result, calls = self.run_redirect("http://rebind.example.com/")
+        self.assertIsNone(result[0])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("10.9.9.9", sc.blocked_requests[0]["reason"])
+
+    def test_redirect_to_literal_localhost_and_reserved_blocked(self):
+        for location in ("http://localhost/", "http://127.0.0.1/",
+                         "http://169.254.169.254/", "http://[::1]/"):
+            with self.subTest(location=location):
+                sc, result, calls = self.run_redirect(location)
+                self.assertIsNone(result[0])
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(sc.blocked_requests)
+
+    def test_https_to_http_downgrade_blocked(self):
+        calls = []
+
+        def fake_http(url, method="GET", data=None, timeout=10, headers=None, opener=None):
+            calls.append(url)
+            return 302, {"Location": "http://scan.example.com/page"}, [], "", url
+
+        sc = pigeon.Scanner("https://scan.example.com/", modules=["headers"], delay=0,
+                            scope="domain")
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=self.fake_getaddrinfo), \
+                mock.patch("pigeon.http_request", side_effect=fake_http):
+            status = sc.request("https://scan.example.com/start")[0]
+        self.assertIsNone(status)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("downgrade", sc.blocked_requests[0]["reason"])
+
+    def test_dns_resolution_failure_blocked(self):
+        def boom(host, port, *args, **kwargs):
+            raise socket.gaierror("name not known")
+
+        sc = pigeon.Scanner("http://scan.example.com/", modules=["headers"], delay=0,
+                            scope="domain")
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=boom), \
+                mock.patch("pigeon.http_request", side_effect=AssertionError("must not send")):
+            status = sc.request("http://scan.example.com/start")[0]
+        self.assertIsNone(status)
+        self.assertIn("DNS resolution failed", sc.blocked_requests[0]["reason"])
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl CLI not available")
+class TlsModuleTests(unittest.TestCase):
+    def test_tls_module_self_signed_local(self):
+        with tempfile.TemporaryDirectory() as td:
+            cert = os.path.join(td, "cert.pem")
+            key = os.path.join(td, "key.pem")
+            r = subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", key,
+                 "-out", cert, "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1"],
+                capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                self.skipTest("openssl could not create a test certificate")
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+            srv.settimeout(0.5)
+            port = srv.getsockname()[1]
+            stop = threading.Event()
+
+            def serve():
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        conn.settimeout(2)
+                        with ctx.wrap_socket(conn, server_side=True) as tls:
+                            try:
+                                tls.recv(64)
+                            except Exception:
+                                pass
+                    except Exception:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+            th = threading.Thread(target=serve, daemon=True)
+            th.start()
+            try:
+                sc = pigeon.Scanner("https://127.0.0.1:%d/" % port, modules=["tls"],
+                                    delay=0, timeout=1)
+                self.assertIsNone(sc.check_tls())
+                titles = [f["title"] for f in sc.findings]
+                self.assertIn("TLS certificate could not be verified", titles)
+                self.assertNotIn("Old TLS version negotiated", titles)
+                self.assertIn("certificate verification failed", sc.tls_status or "")
+                tls_f = [x for x in sc.findings if x["module"] == "tls"][0]
+                self.assertEqual(tls_f["status"], "Suspected")
+            finally:
+                stop.set()
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+                th.join(timeout=2)
 
 
 if __name__ == "__main__":
