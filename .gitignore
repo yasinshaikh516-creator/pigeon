@@ -3,9 +3,9 @@ __pycache__/
 *.pyo
 .venv/
 venv/
-wapiti-lite-report.html
-wapiti-lite-report.json
-wapiti-lite-report.txt
+pigeon-report.html
+pigeon-report.json
+pigeon-report.txt
 report.html
 report.json
 *.log

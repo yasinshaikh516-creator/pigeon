@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Wapiti Lite - a small, safe web vulnerability scanner.
+Pigeon - a small, safe web vulnerability scanner.
 
 It crawls a website that you are allowed to test, runs safe checks
 (security headers, cookies, info disclosure, reflected input, SQL errors)
@@ -24,7 +24,7 @@ import urllib.request
 from collections import deque
 from html.parser import HTMLParser
 
-USER_AGENT = "WapitiLite/1.0 (educational scanner)"
+USER_AGENT = "Pigeon/1.0 (educational scanner)"
 DEFAULT_MAX_PAGES = 25
 REQUEST_DELAY = 0.2
 MAX_BODY = 800_000
@@ -415,7 +415,7 @@ def render_html(summary):
     page = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Wapiti Lite Report</title>
+<title>Pigeon Report</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#0f1420;color:#e6ebf5;font-family:"Segoe UI",system-ui,Arial,sans-serif;line-height:1.55;padding:24px}
@@ -438,7 +438,7 @@ p{font-size:14px}
 .fix{margin-top:6px;color:#b9c6de}
 .empty{color:#93a1bd;text-align:center;padding:20px;border:1px dashed #2a344a;border-radius:8px}
 </style></head><body><div class="wrap">
-<h1>Wapiti Lite — Scan Report</h1>
+<h1>Pigeon — Scan Report</h1>
 <div class="sub">Target: %s</div>
 <div class="box"><b>Pages:</b> %d &nbsp; <b>Forms:</b> %d &nbsp; <b>Requests:</b> %d<br>
 <b>Findings:</b> %s</div>
@@ -451,7 +451,7 @@ p{font-size:14px}
 
 
 def render_text(summary):
-    lines = ["Wapiti Lite report", "Target: " + summary["target"],
+    lines = ["Pigeon report", "Target: " + summary["target"],
              "Pages: %d  Forms: %d  Requests: %d" % (summary["pages"], summary["forms"], summary["requests"]),
              "Findings: %d" % len(summary["findings"]), ""]
     for i, f in enumerate(sorted(summary["findings"], key=lambda x: SEVERITY_ORDER.get(x["severity"], 9)), 1):
@@ -478,7 +478,7 @@ def is_local(url):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Wapiti Lite - a small, safe web vulnerability scanner. "
+        description="Pigeon - a small, safe web vulnerability scanner. "
                     "Use it only on websites you own or have written permission to test."
     )
     parser.add_argument("-u", "--url", required=True, help="Target URL, e.g. http://127.0.0.1:8000/")
@@ -506,7 +506,7 @@ def main():
     summary = scanner.run()
 
     ext = {"html": ".html", "json": ".json", "txt": ".txt"}[args.format]
-    out = args.output or ("wapiti-lite-report" + ext)
+    out = args.output or ("pigeon-report" + ext)
     if args.format == "html":
         content = render_html(summary)
     elif args.format == "json":
