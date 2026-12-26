@@ -4,6 +4,7 @@
 All security tests run against a local test server on 127.0.0.1 only.
 """
 
+import html
 import itertools
 import json
 import os
@@ -37,6 +38,9 @@ BASE_HTML = """<!DOCTYPE html>
 <a href="/search?q=hello">search</a>
 <a href="/search?q=hello&x=1">search two params</a>
 <a href="/redirect?next=home">go</a>
+<a href="/always-sql?id=1">always sql error</a>
+<a href="/encoded?q=hello">encoded</a>
+<a href="/token-form">token form</a>
 <a href="/dir/">dir</a>
 <form action="/search" method="GET"><input name="q" value=""></form>
 <form action="/comment" method="POST"><input name="name" value=""></form>
@@ -170,6 +174,32 @@ class Handler(BaseHTTPRequestHandler):
                            extra={"WWW-Authenticate": 'Basic realm="test"'})
             else:
                 self._send(200, "<html><body>Protected area</body></html>")
+        elif path == "/always-sql":
+            iid = (qs.get("id") or [""])[0]
+            self._send(200, "<html><body>You have an error in your SQL syntax near '" + iid + "</body></html>")
+        elif path == "/encoded":
+            q = (qs.get("q") or [""])[0]
+            self._send(200, "<html><body>Results for " + html.escape(q) + "</body></html>")
+        elif path == "/token-form":
+            self._send(200, "<html><body><form action='/comment-token' method='POST'>"
+                            "<input type='hidden' name='csrf_token' value='abc'>"
+                            "<input name='name' value=''></form></body></html>")
+        elif path == "/sitemap-only":
+            self._send(200, "<html><body>only in sitemap</body></html>")
+        elif path == "/sitemap.xml":
+            port = self.server.server_address[1]
+            xml = ("<?xml version='1.0'?><urlset>"
+                   "<url><loc>http://127.0.0.1:%d/sitemap-only</loc></url>"
+                   "<url><loc>http://evil.example/x</loc></url></urlset>") % port
+            self._send(200, xml, "application/xml")
+        elif path.startswith("/digest/protected"):
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Digest ") and 'username="user"' in auth:
+                self._send(200, "<html><body>Digest OK</body></html>")
+            else:
+                self._send(401, "digest login required", "text/plain", extra={
+                    "WWW-Authenticate":
+                        'Digest realm="test", nonce="abc123nonce", qop="auth", algorithm=MD5'})
         else:
             self._send(404, "not found", "text/plain")
 
@@ -181,6 +211,27 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         self._send(200, "ok")
+
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.requests.append({
+                "path": self.path,
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+            })
+        body = b"<html><body>via proxy</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
 
 
 class PigeonTestCase(unittest.TestCase):
@@ -1028,6 +1079,111 @@ class PigeonTestCase(unittest.TestCase):
             self.assertNotIn("Open redirect", html_text)
             self.assertIn("Scan configuration", html_text)
 
+    # ------------------------------------------- Part 4/5 extra regression tests
+    def test_digest_auth_positive(self):
+        sc = pigeon.Scanner(self.base + "digest/protected/", modules=["headers"],
+                            delay=0, max_pages=1, digest_auth=("user", "pass"))
+        sc.crawl()
+        self.assertEqual(len(sc.pages), 1)
+        self.assertEqual(sc.pages[0]["status"], 200)
+        self.assertIn("Digest OK", sc.pages[0]["body"])
+
+    def test_sitemap_discovery_in_scope_only(self):
+        sc = pigeon.Scanner(self.base, modules=["headers"], delay=0, max_pages=20,
+                            sitemap=True)
+        sc.crawl()
+        urls = [p["url"] for p in sc.pages]
+        self.assertIn(self.base + "sitemap-only", urls)
+        self.assertIn("/sitemap.xml", [r["path"] for r in self.server.requests])
+        self.assertFalse(any("evil.example" in u for u in sc.visited))
+        self.assertFalse(any("evil.example" in u for u, _ in sc.queue))
+
+    def test_sql_baseline_suppresses_false_positive(self):
+        _, summary = self.scan(modules=["sqlerror"], max_pages=20)
+        sql = [f for f in summary["findings"] if f["module"] == "sqlerror"]
+        self.assertTrue(sql)
+        self.assertFalse(any("/always-sql" in f["url"] for f in sql))
+        self.assertTrue(all(f["status"] == "Suspected" for f in sql))
+
+    def test_html_encoded_reflection_not_reported(self):
+        _, summary = self.scan(modules=["reflection"], max_pages=20)
+        ref = [f for f in summary["findings"] if f["module"] == "reflection"]
+        self.assertTrue(any(f["parameter"] == "q" for f in ref))
+        self.assertFalse(any("/encoded" in f["url"] for f in ref))
+        self.assertTrue(all(f["status"] == "Suspected" for f in ref))
+        self.assertTrue(any("Context:" in f["evidence"] for f in ref))
+
+    def test_csrf_form_with_token_field_not_reported(self):
+        _, summary = self.scan(modules=["csrf"], max_pages=20)
+        csrf = [f for f in summary["findings"] if f["module"] == "csrf"]
+        self.assertEqual(len(csrf), 1)
+        self.assertNotIn("/comment-token", csrf[0]["url"])
+
+    def test_all_report_formats_no_secret_leak(self):
+        target = self.base + "page2?token=TOPSECRET77&id=5"
+        sc = pigeon.Scanner(target, modules=["headers"], delay=0, scope="url",
+                            headers={"Authorization": "Basic dXNlcjpwYXNz",
+                                     "X-Api-Key": "KEY12345"},
+                            cookie="session=COOKIEVAL9")
+        sc.crawl()
+        sc.add_finding("headers", "Test finding", "Low", target,
+                       "detail with http://x/?token=TOPSECRET77", "fix",
+                       evidence="password=hunter2 cookie=COOKIEVAL9")
+        summary = sc.summary()
+        secrets = ("TOPSECRET77", "dXNlcjpwYXNz", "KEY12345", "COOKIEVAL9", "hunter2")
+        for name, renderer in pigeon.RENDERERS.items():
+            out = renderer(summary)
+            for secret in secrets:
+                self.assertNotIn(secret, out, msg="%s leaked %s" % (name, secret))
+
+    def test_report_consistency_metadata(self):
+        sc = pigeon.Scanner("http://127.0.0.1:1/", modules=["headers"], delay=0, timeout=0.2)
+        summary = sc.run()
+        summary["blocked_requests"].append({"url": "http://x/", "reason": "test-reason"})
+        summary["errors"].append("mod-error-x")
+        summary["stopped_by_time"] = True
+        summary["stop_reason"] = "max_time"
+        for name in ("html", "txt", "md", "xml", "json"):
+            out = pigeon.RENDERERS[name](summary)
+            self.assertIn("test-reason", out, msg=name)
+            self.assertIn("max_time", out, msg=name)
+        for name in ("html", "txt", "md", "xml"):
+            out = pigeon.RENDERERS[name](summary)
+            self.assertIn("mod-error-x", out, msg=name)
+        csv_text = pigeon.render_csv(summary)
+        self.assertIn("severity", csv_text.splitlines()[0])
+
+    def test_duplicate_findings_are_deduplicated(self):
+        sc, summary = self.scan(modules=["headers"])
+        n = len(summary["findings"])
+        self.assertGreater(n, 0)
+        sc.add_finding("headers", "Missing Content-Security-Policy header", "Medium",
+                       self.base, "duplicate detail", "fix")
+        self.assertEqual(len(sc.findings), n)
+
+    def test_tls_module_respects_scan_deadline(self):
+        sc = pigeon.Scanner("https://127.0.0.1:1/", modules=["tls"], delay=0, timeout=1)
+        sc.deadline = time.monotonic() - 0.01
+        self.assertIsNone(sc.check_tls())
+        self.assertEqual(sc.stop_reason, "max_time")
+        self.assertIn("skipped", sc.tls_status or "")
+        self.assertTrue(any("max_time" in e for e in sc.module_errors))
+
+    def test_cli_more_validation(self):
+        r = self.run_cli("-u", self.base, "--auth-password", "x")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("auth-user", r.stdout.lower())
+        r = self.run_cli("-u", self.base, "--max-time", "nan")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("finite", r.stdout.lower())
+        with tempfile.TemporaryDirectory() as td:
+            r = self.run_cli("-u", self.base, "--session", td)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("directory", r.stdout.lower())
+            r = self.run_cli("-u", self.base, "--session", os.path.join(td, "no_dir", "s.json"))
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("does not exist", r.stdout.lower())
+
 
 class MockedDnsTests(unittest.TestCase):
     """Redirect/IP gate tests with mocked DNS. No real network traffic."""
@@ -1139,6 +1295,129 @@ class MockedDnsTests(unittest.TestCase):
             status = sc.request("http://scan.example.com/start")[0]
         self.assertIsNone(status)
         self.assertIn("DNS resolution failed", sc.blocked_requests[0]["reason"])
+
+    # ---------------------------------------- private IP policy correction
+    def test_private_base_blocked_without_opt_in_and_allowed_with_it(self):
+        calls = []
+
+        def fake_http(url, method="GET", data=None, timeout=10, headers=None, opener=None):
+            calls.append(getattr(pigeon._pin_state, "ip", None))
+            return 200, {}, [], "<html>ok</html>", url
+
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=self.fake_getaddrinfo):
+            sc = pigeon.Scanner("http://internal.example.com/", modules=["headers"],
+                                delay=0, scope="domain")
+            with mock.patch("pigeon.http_request", side_effect=fake_http):
+                status = sc.request("http://internal.example.com/")[0]
+            self.assertIsNone(status)
+            self.assertEqual(calls, [])
+            self.assertIn("blocked non-public address 10.5.5.5 (private)",
+                          sc.blocked_requests[0]["reason"])
+            self.assertIn("allow-private", sc.blocked_requests[0]["reason"])
+            sc2 = pigeon.Scanner("http://internal.example.com/", modules=["headers"],
+                                 delay=0, scope="domain", allow_private=True)
+            with mock.patch("pigeon.http_request", side_effect=fake_http):
+                status2 = sc2.request("http://internal.example.com/")[0]
+            self.assertEqual(status2, 200)
+            self.assertEqual(calls, ["10.5.5.5"])
+            self.assertEqual(sc2.blocked_requests, [])
+
+    def test_link_local_blocked_even_with_opt_in(self):
+        sc = pigeon.Scanner("http://link.example.com/", modules=["headers"], delay=0,
+                            scope="domain", allow_private=True)
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=self.fake_getaddrinfo):
+            reason, pin = sc.authorize_request("http://link.example.com/")
+        self.assertIsNone(pin)
+        self.assertIn("169.254.169.254", reason)
+        self.assertIn("linklocal", reason)
+
+    def test_loopback_hostname_requires_explicit_opt_in(self):
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=self.fake_getaddrinfo):
+            sc = pigeon.Scanner("http://local.example.com/", modules=["headers"],
+                                delay=0, scope="domain")
+            reason, pin = sc.authorize_request("http://local.example.com/")
+            self.assertIsNone(pin)
+            self.assertIn("127.0.0.1", reason)
+            self.assertFalse(sc.base_is_local)
+            sc2 = pigeon.Scanner("http://local.example.com/", modules=["headers"],
+                                 delay=0, scope="domain", allow_private=True)
+            reason2, pin2 = sc2.authorize_request("http://local.example.com/")
+            self.assertIsNone(reason2)
+            self.assertEqual(pin2, "127.0.0.1")
+            sc3 = pigeon.Scanner("http://localhost:8000/", modules=["headers"], delay=0)
+            self.assertTrue(sc3.base_is_local)
+
+    def test_cross_host_private_stays_blocked_with_allow_private(self):
+        sc = pigeon.Scanner("http://scan.example.com/", modules=["headers"], delay=0,
+                            scope="domain", allow_private=True)
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=self.fake_getaddrinfo):
+            reason, pin = sc.authorize_request("http://internal.example.com/secret")
+        self.assertIsNone(pin)
+        self.assertIn("blocked non-public address", reason)
+        self.assertIn("10.5.5.5", reason)
+
+    def test_all_dns_answers_must_be_allowed(self):
+        def mixed(host, port, *args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.5.5.5", port or 80))]
+
+        sc = pigeon.Scanner("http://scan.example.com/", modules=["headers"], delay=0,
+                            scope="domain")
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=mixed), \
+                mock.patch("pigeon.http_request", side_effect=AssertionError("must not send")):
+            status = sc.request("http://scan.example.com/")[0]
+        self.assertIsNone(status)
+        self.assertIn("10.5.5.5", sc.blocked_requests[0]["reason"])
+
+    def test_dns_rebinding_second_resolution_private_blocked(self):
+        responses = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))],
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.9.9.9", 80))],
+        ]
+        calls = []
+
+        def fake_http(url, method="GET", data=None, timeout=10, headers=None, opener=None):
+            calls.append(url)
+            return 200, {}, [], "<html>ok</html>", url
+
+        sc = pigeon.Scanner("http://scan.example.com/", modules=["headers"], delay=0,
+                            scope="domain")
+        with mock.patch("pigeon.socket.getaddrinfo", side_effect=responses), \
+                mock.patch("pigeon.http_request", side_effect=fake_http):
+            first = sc.request("http://scan.example.com/a")
+            second = sc.request("http://scan.example.com/b")
+        self.assertEqual(first[0], 200)
+        self.assertIsNone(second[0])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("10.9.9.9", sc.blocked_requests[0]["reason"])
+
+    def test_http_proxy_positive_local(self):
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        proxy.lock = threading.Lock()
+        proxy.requests = []
+        th = threading.Thread(target=proxy.serve_forever, daemon=True)
+        th.start()
+        real_gai = socket.getaddrinfo
+        try:
+            def fake_gai(host, port, *args, **kwargs):
+                if host == "scan.example.com":
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                             ("93.184.216.34", port or 80))]
+                return real_gai(host, port, *args, **kwargs)
+
+            pport = proxy.server_address[1]
+            sc = pigeon.Scanner("http://scan.example.com/", modules=["headers"], delay=0,
+                                scope="domain", proxy="http://127.0.0.1:%d" % pport)
+            with mock.patch("pigeon.socket.getaddrinfo", side_effect=fake_gai):
+                status, _, _, body, _ = sc.request("http://scan.example.com/page")
+            self.assertEqual(status, 200)
+            self.assertIn("via proxy", body)
+            self.assertEqual(len(proxy.requests), 1)
+            self.assertIn("scan.example.com", proxy.requests[0]["path"])
+            self.assertEqual(sc.blocked_requests, [])
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
 
 
 @unittest.skipUnless(shutil.which("openssl"), "openssl CLI not available")

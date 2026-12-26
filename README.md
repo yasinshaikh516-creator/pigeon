@@ -59,6 +59,12 @@ python3 pigeon.py -u https://example.com/ --authorized --resume scan.json
 # Swagger/OpenAPI paths bhi crawl karo
 python3 pigeon.py -u https://example.com/ --authorized --swagger
 
+# sitemap.xml se in-scope URLs bhi queue mein lo
+python3 pigeon.py -u https://example.com/ --authorized --sitemap
+
+# Private network target (sirf apna network; --authorized bhi chahiye)
+python3 pigeon.py -u http://10.0.0.5/ --authorized --allow-private
+
 # Tests chalao
 python3 -m unittest discover -s tests -v
 ```
@@ -132,6 +138,8 @@ detail aur fix.
 | `--skip` | Is parameter par active checks skip karo |
 | `-r, --remove` | Is parameter ko crawled URLs se hatao |
 | `--swagger` | Swagger/OpenAPI docs padhkar unke API paths bhi crawl karo |
+| `--sitemap` | Scoped `sitemap.xml` padhkar in-scope URLs bhi queue mein daalo (max 100) |
+| `--allow-private` | Private (RFC1918/ULA) base host ke liye explicit opt-in (sirf apna network) |
 | `--session` | Scan state file mein save karo |
 | `--resume` | Saved scan ko resume karo |
 | `--clean-session` | Scan ke baad session file delete karo |
@@ -172,10 +180,19 @@ se jaati hain. Har request aur har redirect hop par ye checks hote hain:
 
 - URL format (sirf http/https, no userinfo, no control characters, valid port).
 - Scope check (upar wale rules).
-- DNS resolution phir IP address check. Loopback, private, link-local, reserved
-  aur multicast addresses block hote hain. Exception sirf tab hai jab host
-  bilkul wahi approved target host ho aur IP wahi ho jo target host ne khud
-  resolve kiya tha (local test ke liye).
+- DNS resolution ke baad HAR resolved IP check hota hai (sirf ek nahi).
+  Policy:
+  - Public IP: allowed.
+  - Loopback (`localhost`, `127.x`, `::1`): sirf tab allowed jab configured
+    target host khud `localhost` ya literal loopback IP ho (local test). Normal
+    domain jo loopback par resolve hota hai, wo block hota hai.
+  - Private (RFC1918 / ULA): default block, base host ke liye bhi. Explicit
+    opt-in `--allow-private` chahiye, aur ye sirf configured base host par
+    lagta hai. Non-local target ke liye `--authorized` bhi chahiye.
+  - Link-local (jaise `169.254.169.254`), reserved, multicast aur unspecified
+    hamesha block hote hain, `--allow-private` ke saath bhi.
+  - Base host ke alawa kisi bhi host (jaise domain-scope subdomain) ke liye
+    sirf public IP allowed hai.
 - Jo IP validate hota hai, connection usi IP par pin hota hai (DNS rebinding
   se bachne ke liye), Host header aur TLS SNI original hostname ke saath.
 - Redirect manually handle hote hain: maximum 5 redirects, redirect loop
@@ -194,15 +211,21 @@ Limitations:
   destination IP check proxy ke upar depend karta hai. URL scope check phir bhi
   hota hai. Proxy ke saath TLS check skip hota hai (reason report errors mein).
 - DNS pinning hostname resolution ke baad IP par hoti hai. Agar server ek hi
-  hostname par multiple IP deta hai aur koi ek public hai, Pigeon pehla public
-  IP use karta hai; koi bhi non-public (non-approved) IP ho to request block
-  hoti hai.
+  hostname par multiple IP deta hai, to har resolved IP check hota hai. Koi
+  bhi disallowed IP ho to poori request block hoti hai (pehla public IP use
+  nahi hota). Har hop par DNS dobara resolve hota hai, isliye rebinding
+  attempt bhi block hota hai.
 
-## robots.txt aur folder scope
+## robots.txt, sitemap aur folder scope
 
 `robots.txt` hamesha site root par hota hai. Folder-level scan (jaise `/app/`)
 mein root `robots.txt` scope ke bahar hota hai, isliye Pigeon use request nahi
 karta. Root scope scan mein hi `robots.txt` check hota hai.
+
+`--sitemap` dene par Pigeon base folder ka `sitemap.xml` (scope mein ho to) ek
+baar padhta hai. Uske `<loc>` URLs mein se sirf in-scope URLs queue mein jaate
+hain (max 100). Out-of-scope ya external sitemap URL ignore hota hai. Ye opt-in
+hai; default crawl behaviour nahi badalta.
 
 ## Time limits
 
@@ -212,7 +235,10 @@ karta. Root scope scan mein hi `robots.txt` check hota hai.
 - `--max-attack-time` active checks par alag se lagta hai.
 - Time limit se scan jaldi ruka to output mein line aati hai, summary mein
   `stopped_by_time: true` aur `stop_reason` (`max_time` ya `max_attack_time`)
-  hota hai, aur report mein bhi dikhta hai.
+  hota hai, aur report mein bhi dikhta hai (HTML, TXT, MD, XML, JSON).
+- `tls` module ke dono socket connections bhi remaining `--max-time` deadline
+  ke andar timeout use karte hain. Deadline nikalne par TLS check skip hota hai
+  aur reason `errors` aur `tls_status` mein dikhta hai.
 
 ## Session file security
 
@@ -241,10 +267,11 @@ Session file (`--session` / `--resume`) ko untrusted input maana jaata hai.
 
 ## Authentication limitations
 
-- Basic auth: implemented aur tested.
-- Digest auth: code hai, positive test nahi hua (PARTIAL).
+- Basic auth: implemented aur tested (local server).
+- Digest auth: implemented aur local digest server ke against positive test hua
+  (IMPLEMENTED, tested).
 - NTLM, login-form auto-fill, browser cookie import: MISSING (safety ya scope
-  reason).
+  reason). Pigeon login form mein password khud nahi bharta.
 - Cross-origin redirect par auth credentials strip hote hain. Digest credentials
   bhi cross-origin hop par use nahi hote.
 
@@ -258,18 +285,23 @@ verification alag se karta hai. `--proxy` ke saath TLS check skip hota hai aur
 reason `errors` mein aata hai. Connection/TLS fail hone par reason visible hota
 hai, use pass nahi maana jaata. Summary mein `tls_status` bhi hota hai (not
 applicable / skipped / protocol probe failed / certificate verification failed
-/ etc.).
+/ etc.). Dono TLS connections remaining `--max-time` deadline respect karte hain.
+TLS probe OpenSSL security level par depend karta hai; purana local server
+probe fail ho sakta hai aur wo error ke roop mein dikhta hai.
 
 ## SQLi, XSS aur CSRF detection limitations
 
 - `sqlerror`: parameter value mein single quote add karke database error text
-  dhoondhta hai, aur original value wale baseline response se compare karta hai.
-  Finding always `Suspected` hoti hai. Pigeon SQL injection confirm nahi karta,
-  data extract nahi karta, aur blind/time-based tests nahi chalata.
+  dhoondhta hai, aur original value wale baseline response se compare karta hai
+  (whitespace aur case normalize karke). Agar error text baseline mein pehle se
+  hai to finding nahi banti (false positive kam). Finding always `Suspected`
+  hoti hai. Pigeon SQL injection confirm nahi karta, data extract nahi karta,
+  aur blind/time-based tests nahi chalata.
 - `reflection`: ek unique marker (quotes aur angle brackets ke saath) bhejkar
-  dekhta hai ki wo response body mein waisa hi wapas aata hai ya nahi. Finding
-  always `Suspected` hoti hai; Pigeon browser rendering ya script execution
-  confirm nahi karta.
+  dekhta hai ki wo response body mein *raw* (HTML-encode ke bina) wapas aata
+  hai ya nahi. Sirf HTML-encoded reflection report nahi hoti. Evidence mein
+  marker ke aas-paas ka context snippet hota hai. Finding always `Suspected`
+  hoti hai; Pigeon browser rendering ya script execution confirm nahi karta.
 - `csrf`: sirf ye dekhta hai ki POST form mein token-jaisa field name hai ya
   nahi. Token ki randomness, rotation ya server-side check verify nahi hota.
   Isliye finding `Suspected`, confidence Low hoti hai. SameSite cookies ya
@@ -293,6 +325,9 @@ update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
 - Module errors aur exception text redact hote hain.
 - `-H`, `-C`, `--cookie-file` aur `--auth-password` ki values config report mein
   nahi jaati (sirf boolean flags).
+- Finding ke title, URL, evidence, detail aur fix sab redact hote hain. Saare
+  report formats (HTML, JSON, TXT, CSV, MD, XML) par credential/query-token
+  leakage test hota hai.
 
 ## Wapiti 3.2.10 vs Pigeon (honest comparison)
 
@@ -303,7 +338,7 @@ update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
 | Depth, max links/page, max params, time limits, timeout | IMPLEMENTED | tested |
 | Custom headers, User-Agent, SSL verify off | IMPLEMENTED | tested |
 | Basic auth | IMPLEMENTED | tested |
-| Digest auth | PARTIAL | code hai, positive test nahi hua |
+| Digest auth | IMPLEMENTED | local digest server ke against positive test hua |
 | NTLM auth | MISSING | |
 | Login form auth / auto-fill | MISSING | safety reason |
 | Cookie string, JSON cookie file | IMPLEMENTED | tested; values validated |
@@ -311,7 +346,7 @@ update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
 | Crawler (links, forms, GET/POST params, dedupe) | IMPLEMENTED | tested; sequential |
 | Session save/resume | IMPLEMENTED | validated untrusted input, checksum; tested |
 | Concurrency | PARTIAL | check workers parallel; crawl sequential |
-| HTTP/HTTPS proxy | PARTIAL | code hai; real proxy ke against test nahi hua; IP pinning proxy par depend karta hai |
+| HTTP/HTTPS proxy | PARTIAL | local HTTP proxy ke against test hua; real HTTPS CONNECT proxy/public target untested; IP pinning proxy par depend karta hai |
 | SOCKS / Tor | MISSING | PySocks/Tor nahi |
 | Intercepting proxy (MITM) mode | MISSING | |
 | Request/response logging | PARTIAL | verbose request log + `--log` (redacted); response body log nahi |
@@ -331,11 +366,58 @@ update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
 | Weak authentication indicators | PARTIAL | cleartext password form + auth over HTTP |
 | Known error disclosure | IMPLEMENTED | `sqlerror` |
 | Swagger/OpenAPI | IMPLEMENTED | `api` module + `--swagger` |
+| Sitemap.xml discovery | IMPLEMENTED | opt-in `--sitemap`; sirf in-scope URLs, max 100; tested |
 | Headless browser / JS crawling | MISSING | |
 | CMS / tech fingerprinting | PARTIAL | `tech` module (common stacks) |
 | API endpoint discovery | PARTIAL | only from OpenAPI specs |
 | Reports: HTML, JSON, TXT, CSV, MD, XML | IMPLEMENTED | tested |
-| Report: config, URLs, evidence, confidence, timestamps | IMPLEMENTED | tested; sensitive values redacted |
+| Report: config, URLs, evidence, confidence, timestamps, tls_status, blocked requests, errors, stop reason | IMPLEMENTED | tested; CSV findings-only |
+| Report credential leakage protection | IMPLEMENTED | tested on all 6 formats |
+
+## Requirements aur supported platforms
+
+- Python 3.8+ (tested on Python 3.12). Sirf standard library; koi pip package
+  nahi chahiye.
+- Linux (Kali) aur Windows par chalta hai. Terminal/CLI tool hai.
+- Local TLS test ke liye `openssl` CLI chahiye (optional; na ho to wo test
+  skip hota hai).
+- Network: target tak HTTP/HTTPS; optional HTTP/HTTPS proxy.
+
+## Known false-positive risks
+
+- `csrf`: token-jaisa field na ho to bhi SameSite cookies ya Origin check se
+  form protected ho sakta hai. Isliye finding `Suspected`, confidence Low.
+- `reflection`: raw reflection sirf ek sign hai; executable XSS confirm nahi
+  hota (context aur browser rendering alag se check karo).
+- `sqlerror`: single quote se error text ka aana sign hai; baseline compare
+  false positive kam karta hai lekin confirm SQL injection nahi karta.
+- `backup`: file ka pattern match content heuristic hai; uncommon file format
+  miss ho sakta hai.
+- `cors`: Origin reflection check simple hai; complex CORS policies galat
+  classify ho sakti hain.
+- `tech`: fingerprint markers se guess hota hai, version confirm nahi hota.
+
+## Missing, partial aur untested features
+
+- MISSING (safety reason): SSRF, XXE, command injection, LDAP injection, CRLF
+  injection, path traversal / local file disclosure, remote file inclusion,
+  file upload testing, blind/time-based SQLi, XSS payload confirmation,
+  NTLM auth, login-form auto-fill, browser cookie import, SOCKS/Tor,
+  intercepting MITM proxy, headless browser / JS crawling.
+- PARTIAL: SQLi/XSS/CSRF heuristics, TLS audit (version + certificate only),
+  concurrency (check workers only, crawl sequential), tech fingerprinting,
+  API endpoint discovery (OpenAPI specs only), HTTP/HTTPS proxy (local HTTP
+  proxy tested; HTTPS CONNECT tunnel untested), public suffix list (built-in,
+  limited).
+- UNTESTED: real public targets, real HTTPS proxy/CONNECT, environment proxy
+  variables, Windows/Linux TLS probe differences on old servers.
+
+## Responsible use
+
+Pigeon sirf apni website, apne lab ya likhit permission wali site par chalao.
+`--authorized` ke bina non-localhost target block hota hai. Private network
+par `--allow-private` sirf apne network ke liye use karo. Pigeon data nahi
+badalta, exploit nahi karta aur traffic chhupata nahi.
 
 ## Tests
 
@@ -343,9 +425,10 @@ update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
 python3 -m unittest discover -s tests -v
 ```
 
-Tests local test servers (127.0.0.1) aur mocked DNS par chalte hain. Koi bahar
-ki site nahi chhui jaati. Local self-signed TLS test ke liye `openssl` CLI
-chahiye; na ho to wo test skip hota hai.
+Test suite 93 unittest tests chalata hai: local HTTP test servers (127.0.0.1),
+mocked DNS, local self-signed TLS fixture, local digest auth server aur local
+HTTP proxy. Koi bahar ki site nahi chhui jaati. Local self-signed TLS test ke
+liye `openssl` CLI chahiye; na ho to wo test skip hota hai.
 
 ## Learning guide
 

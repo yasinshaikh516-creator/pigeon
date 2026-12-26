@@ -22,6 +22,7 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import random
 import re
@@ -49,6 +50,7 @@ MAX_BODY = 800_000
 MAX_FORMS = 30
 REDIRECT_MARKER_HOST = "pigeon-check.invalid"
 MAX_REDIRECTS = 5
+MAX_SITEMAP_URLS = 100
 
 # Session file format (see load_state / save_state for validation limits)
 SESSION_MAGIC = "pigeon-session"
@@ -184,7 +186,8 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
 
 
-def build_opener(proxy=None, ssl_ctx=None, digest_auth=None, follow_redirects=True):
+def build_opener(proxy=None, ssl_ctx=None, digest_auth=None, follow_redirects=True,
+                 digest_uri=None):
     handlers = [_PinnedHTTPHandler(),
                 _PinnedHTTPSHandler(context=ssl_ctx if ssl_ctx is not None
                                     else ssl.create_default_context())]
@@ -193,7 +196,7 @@ def build_opener(proxy=None, ssl_ctx=None, digest_auth=None, follow_redirects=Tr
     if digest_auth:
         user, password = digest_auth
         pm = urllib.request.HTTPPasswordMgrWithDefaultRealm()
-        pm.add_password(None, None, user, password)
+        pm.add_password(None, digest_uri, user, password)
         handlers.append(urllib.request.HTTPDigestAuthHandler(pm))
         handlers.append(urllib.request.HTTPBasicAuthHandler(pm))
     if not follow_redirects:
@@ -405,18 +408,49 @@ def registered_domain(host):
     return suffix if suffix is not None else normalize_hostname(host)
 
 
-def is_public_ip(ip):
-    """True only for globally routable unicast addresses."""
+def ip_kind(ip):
+    """Classify an IP address string. Returns one of: public, loopback,
+    private, linklocal, reserved, invalid."""
     try:
         addr = ipaddress.ip_address(str(ip).split("%")[0])
+    except ValueError:
+        return "invalid"
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:
+        return "loopback"
+    if addr.is_link_local:
+        return "linklocal"
+    if addr.is_private:
+        return "private"
+    if addr.is_reserved or addr.is_multicast or addr.is_unspecified:
+        return "reserved"
+    if addr.is_global:
+        return "public"
+    return "reserved"
+
+
+def is_public_ip(ip):
+    """True only for globally routable unicast addresses."""
+    return ip_kind(ip) == "public"
+
+
+def is_local_host(host):
+    """True for 'localhost', '*.localhost' and literal loopback IPs only.
+    A normal domain name that happens to resolve to loopback is NOT local
+    here (DNS could point it anywhere)."""
+    if not host:
+        return False
+    h = host.lower().rstrip(".")
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(h)
     except ValueError:
         return False
     if addr.version == 6 and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
-    if (addr.is_private or addr.is_loopback or addr.is_link_local or
-            addr.is_reserved or addr.is_multicast or addr.is_unspecified):
-        return False
-    return bool(addr.is_global)
+    return addr.is_loopback
 
 
 def _is_sensitive_name(name):
@@ -596,6 +630,22 @@ def parse_page(text):
     return p.links, [f for f in p.forms if f["inputs"]]
 
 
+def reflection_snippet(body, needle, radius=40):
+    """Short context around a reflected marker, for finding evidence."""
+    idx = body.find(needle)
+    if idx < 0:
+        return ""
+    start = max(0, idx - radius)
+    end = min(len(body), idx + len(needle) + radius)
+    snippet = " ".join(body[start:end].split())
+    return snippet[:200]
+
+
+def normalize_body_text(text):
+    """Lowercase and collapse whitespace for response comparison."""
+    return re.sub(r"\s+", " ", (text or "").lower())
+
+
 def normalize_url(base, href):
     if not href or href.startswith(("javascript:", "mailto:", "tel:", "#")):
         return None
@@ -655,7 +705,7 @@ class Scanner:
                  max_files_per_dir=10, include_params=(), insecure=False,
                  proxy=None, digest_auth=None, concurrency=1, max_time=0,
                  max_attack_time=0, use_swagger=False, session_path=None,
-                 config=None):
+                 allow_private=False, sitemap=False, config=None):
         self.base_url = validate_target_url(base_url)
         parsed = urllib.parse.urlsplit(self.base_url)
         self.base_scheme = parsed.scheme.lower()
@@ -663,6 +713,7 @@ class Scanner:
         self.base_port = parsed.port or (443 if self.base_scheme == "https" else 80)
         self.base_netloc = parsed.netloc
         self.base_host = parsed.netloc.lower()
+        self.base_is_local = is_local_host(self.base_hostname)
         if scope not in ("url", "page", "folder", "subdomain", "domain"):
             raise ValueError("unsupported scope: %r" % (scope,))
         self.scope = scope
@@ -673,16 +724,16 @@ class Scanner:
         if not _is_int(max_pages) or max_pages < 1:
             raise ValueError("max_pages must be 1 or more")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or \
-                timeout <= 0 or timeout > 3600:
+                not math.isfinite(timeout) or timeout <= 0 or timeout > 3600:
             raise ValueError("timeout must be greater than 0 and at most 3600 seconds")
         if isinstance(delay, bool) or not isinstance(delay, (int, float)) or \
-                delay < 0 or delay > 3600:
+                not math.isfinite(delay) or delay < 0 or delay > 3600:
             raise ValueError("delay must be between 0 and 3600 seconds")
         if isinstance(max_time, bool) or not isinstance(max_time, (int, float)) or \
-                max_time < 0:
+                not math.isfinite(max_time) or max_time < 0:
             raise ValueError("max_time must be 0 or more seconds")
         if isinstance(max_attack_time, bool) or not isinstance(max_attack_time, (int, float)) or \
-                max_attack_time < 0:
+                not math.isfinite(max_attack_time) or max_attack_time < 0:
             raise ValueError("max_attack_time must be 0 or more seconds")
         if not _is_int(depth) or depth < 0:
             raise ValueError("depth must be 0 or more")
@@ -744,6 +795,7 @@ class Scanner:
         self.max_attack_time = max_attack_time
         self.concurrency = concurrency
         self.use_swagger = bool(use_swagger)
+        self.use_sitemap = bool(sitemap)
         self.session_path = session_path
         self.config = config or {}
         self.deadline = None
@@ -758,7 +810,7 @@ class Scanner:
         self.blocked_requests = []
         self.stop_reason = None
         self.tls_status = None
-        self._approved_ips = None
+        self.allow_private = bool(allow_private)
         self.allow_https_downgrade = False
 
         self.modules = set(modules or MODULE_NAMES)
@@ -768,7 +820,8 @@ class Scanner:
         self.ssl_ctx = make_ssl_context(insecure)
         self.digest_auth = digest_auth
         self.opener = build_opener(proxy=self.proxy, ssl_ctx=self.ssl_ctx,
-                                   digest_auth=digest_auth, follow_redirects=False)
+                                   digest_auth=digest_auth, follow_redirects=False,
+                                   digest_uri=self.base_url)
         self.opener_cross = build_opener(proxy=self.proxy, ssl_ctx=self.ssl_ctx,
                                          digest_auth=None, follow_redirects=False)
         self.no_redirect_opener = self.opener
@@ -795,8 +848,8 @@ class Scanner:
                 "url": url,
                 "parameter": parameter,
                 "evidence": redact_text(evidence or ""),
-                "detail": detail,
-                "fix": fix,
+                "detail": redact_text(detail),
+                "fix": redact_text(fix),
             })
 
     # ------------------------------------------------- time and stop reason
@@ -818,6 +871,17 @@ class Scanner:
             return True
         return False
 
+    def _remaining_timeout(self):
+        """Timeout for one network operation, limited by the remaining
+        max_time deadline. Returns None when the deadline is reached."""
+        if not self.deadline:
+            return self.timeout
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            self._mark_time_stop("max_time")
+            return None
+        return max(0.05, min(self.timeout, remaining))
+
     # ---------------------------------------------- centralized request gate
     def _record_blocked(self, url, reason):
         entry = {"url": redact_url(url), "reason": reason}
@@ -837,22 +901,23 @@ class Scanner:
                 ips.append(ip)
         return ips
 
-    def _approved_base_ips(self):
-        if self._approved_ips is None:
-            try:
-                self._approved_ips = self._resolve_ips(self.base_hostname, self.base_port)
-            except (OSError, UnicodeError):
-                self._approved_ips = []
-        return self._approved_ips
-
     def authorize_request(self, url):
         """The single network authorization gate. Returns
         (blocked_reason_or_None, pinned_ip_or_None). Checks: URL format,
-        scan scope, DNS resolution and IP address class. Loopback, private,
-        link-local, reserved and multicast addresses are blocked unless the
-        host is exactly the approved target host AND the address is one that
-        the target host itself resolved to. The returned IP is pinned for
-        the actual connection (DNS rebinding protection)."""
+        scan scope, DNS resolution and IP address class for EVERY resolved
+        address. Policy:
+        - Public addresses: always allowed.
+        - Loopback: allowed only for local test targets whose configured
+          host is 'localhost' or a literal loopback IP. A normal domain name
+          that resolves to loopback is blocked.
+        - Private (RFC1918 / ULA): blocked by default for every host,
+          including the base host. Requires explicit opt-in
+          (--allow-private) and only for the configured base host.
+        - Link-local, reserved, multicast and unspecified: always blocked.
+        - Any host other than the base host must resolve to public addresses
+          only.
+        The chosen validated IP is pinned for the actual connection (DNS
+        rebinding protection)."""
         parts = split_url_or_none(url)
         if parts is None:
             return "invalid URL (scheme, host, port or userinfo)", None
@@ -866,22 +931,31 @@ class Scanner:
             return "DNS resolution failed for %s" % host, None
         if not ips:
             return "DNS resolution returned no address for %s" % host, None
-        base_ips = self._approved_base_ips()
+        is_base = (host == self.base_hostname)
         chosen = None
         for ip in ips:
-            if is_public_ip(ip):
-                if chosen is None:
-                    chosen = ip
-                continue
-            if host == self.base_hostname and ip in base_ips:
-                if chosen is None:
-                    chosen = ip
-                continue
-            kind = "prohibited address"
-            if not chosen and not is_public_ip(ip):
-                kind = "blocked non-public address"
-            return "%s %s (loopback/private/link-local/reserved) for host %s" % (
-                kind, ip, host), None
+            kind = ip_kind(ip)
+            allowed = False
+            if kind == "public":
+                allowed = True
+            elif is_base and kind == "loopback" and self.base_is_local:
+                # Local test target: literal loopback IP or localhost.
+                allowed = True
+            elif is_base and kind in ("private", "loopback") and self.allow_private:
+                # Explicit opt-in (--allow-private) for the base host only.
+                allowed = True
+            if not allowed:
+                if kind == "private":
+                    return ("blocked non-public address %s (private) for host %s "
+                            "(use --allow-private only for networks you own)" % (ip, host)), None
+                if kind == "loopback":
+                    return ("blocked non-public address %s (loopback) for host %s "
+                            "(loopback is allowed only for localhost or loopback targets)"
+                            % (ip, host)), None
+                return ("blocked non-public address %s (%s) for host %s"
+                        % (ip, kind, host)), None
+            if chosen is None:
+                chosen = ip
         return None, chosen
 
     def _same_origin(self, url):
@@ -1056,9 +1130,36 @@ class Scanner:
         return urllib.parse.urlunparse(p._replace(query=urllib.parse.urlencode(q)))
 
     # ----------------------------------------------------------------- crawl
+    def _sitemap_urls(self):
+        """Discover URLs from one scoped sitemap.xml (base folder only).
+        Every URL must pass the scope check and the count is limited."""
+        if self.scope in ("url", "page") or self.out_of_time():
+            return []
+        url = urllib.parse.urljoin(self.base_folder_url(), "sitemap.xml")
+        if not self.in_scope(url):
+            return []
+        status, _, _, body, _ = self.request(url)
+        if status != 200 or not body:
+            return []
+        found = []
+        for m in re.finditer(r"<loc>\s*([^<\s]{1,2048})\s*</loc>", body, re.I):
+            if len(found) >= MAX_SITEMAP_URLS:
+                break
+            raw = html.unescape(m.group(1)).strip()
+            u = normalize_url(url, raw)
+            if not u:
+                continue
+            u = self.clean_link(u)
+            if self.in_scope(u, 0) and u not in found:
+                found.append(u)
+        return found
+
     def _seed_queue(self):
         for start in [self.base_url] + self.extra_starts:
             if self.in_scope(start, 0) and (start, 0) not in self.queue:
+                self.queue.append((start, 0))
+        for start in self._sitemap_urls() if self.use_sitemap else []:
+            if (start, 0) not in self.queue:
                 self.queue.append((start, 0))
         if self.use_swagger:
             for path in self.discover_swagger_paths():
@@ -1342,6 +1443,9 @@ class Scanner:
         host = self.base_hostname
         port = self.base_port
         if self.out_of_time():
+            self.tls_status = "skipped (max_time reached)"
+            with self.lock:
+                self.module_errors.append("tls: skipped because max_time was reached")
             return None
         reason, pin = self.authorize_request(self.base_url)
         if reason:
@@ -1361,7 +1465,13 @@ class Scanner:
                     ctx.minimum_version = ssl.TLSVersion.TLSv1
             except (AttributeError, ValueError):
                 pass
-            with socket.create_connection((connect_ip, port), timeout=self.timeout) as raw:
+            tmo = self._remaining_timeout()
+            if tmo is None:
+                self.tls_status = "skipped (max_time reached)"
+                with self.lock:
+                    self.module_errors.append("tls: skipped because max_time was reached")
+                return None
+            with socket.create_connection((connect_ip, port), timeout=tmo) as raw:
                 with ctx.wrap_socket(raw, server_hostname=host) as s:
                     version = s.version() or ""
             if version in ("SSLv3", "TLSv1", "TLSv1.1"):
@@ -1388,9 +1498,15 @@ class Scanner:
                 self.module_errors.append(msg)
         if self.out_of_time():
             return None
+        tmo2 = self._remaining_timeout()
+        if tmo2 is None:
+            self.tls_status = "skipped (max_time reached)"
+            with self.lock:
+                self.module_errors.append("tls: skipped because max_time was reached")
+            return None
         try:
             vctx = ssl.create_default_context()
-            with socket.create_connection((connect_ip, port), timeout=self.timeout) as raw:
+            with socket.create_connection((connect_ip, port), timeout=tmo2) as raw:
                 with vctx.wrap_socket(raw, server_hostname=host) as s2:
                     cert = s2.getpeercert()
             self.tls_status = "certificate verified"
@@ -1672,18 +1788,31 @@ class Scanner:
             "you have an error in your sql syntax",
             "unclosed quotation mark",
             "mysql_fetch",
+            "mysql_num_rows",
             "warning: mysql",
             "sqlite3.operationalerror",
             "sqlite error",
             "ora-01756",
             "ora-00933",
+            "ora-00942",
+            "ora-00904",
+            "ora-01722",
+            "ora-06512",
             "postgresql query failed",
             "quoted string not properly terminated",
             "syntax error at or near",
             "pg_query",
             "mysqli_sql_exception",
+            "sqlstate",
+            "microsoft ole db provider",
+            "odbc sql server driver",
+            "incorrect syntax near",
+            "unclosed quotation mark after the character string",
+            "sql command not properly ended",
+            "unterminated string literal",
+            "unterminated quoted string",
         ]
-        lb = body.lower()
+        lb = normalize_body_text(body)
         for p in patterns:
             if p in lb:
                 return p
@@ -1718,19 +1847,24 @@ class Scanner:
                 test = list(all_params)
                 test[idx] = (name, probe)
                 status, _, _, body, _ = self._send_params(url, method, test)
-                if status is not None and body and probe in body:
-                    self.add_finding(
-                        "reflection", "Reflected input found (possible XSS)", "High", url,
-                        "Heuristic result: parameter '" + name + "' reflected the whole test "
-                        "marker (including quotes and angle brackets) in the response body. "
-                        "This is only a sign of possible cross-site scripting. Pigeon does NOT "
-                        "confirm script execution or browser rendering. Check by hand.",
-                        "Encode all output for the correct context and validate input on the server. "
-                        "Verify the finding manually in a safe test page.",
-                        key="reflect-" + name,
-                        status="Suspected", confidence="Medium", parameter=name,
-                        evidence="Parameter '%s': marker '%s' reflected in the response body" % (name, probe),
-                    )
+                if status is not None and body:
+                    if probe in body:
+                        ctx = reflection_snippet(body, probe)
+                        self.add_finding(
+                            "reflection", "Reflected input found (possible XSS)", "High", url,
+                            "Heuristic result: parameter '" + name + "' reflected the whole test "
+                            "marker (including quotes and angle brackets) raw in the response body. "
+                            "This is only a sign of possible cross-site scripting. Pigeon does NOT "
+                            "confirm script execution or browser rendering. Check by hand.",
+                            "Encode all output for the correct context and validate input on the server. "
+                            "Verify the finding manually in a safe test page.",
+                            key="reflect-" + name,
+                            status="Suspected", confidence="Medium", parameter=name,
+                            evidence="Parameter '%s': raw marker '%s' reflected (not HTML-encoded). "
+                                     "Context: %s" % (name, probe, ctx or "(none)"),
+                        )
+                    # HTML-encoded-only reflection is not reported: encoding removes
+                    # the direct script-injection sign in an HTML context.
             if self.out_of_attack_time():
                 return
             if self.on("sqlerror"):
@@ -1741,10 +1875,11 @@ class Scanner:
                     err = self._check_sql_error(body)
                     if err:
                         # Baseline request with the original value: report only
-                        # if the error text was not already present.
+                        # if the error text was not already present (whitespace
+                        # and case normalized).
                         base_status, _, _, base_body, _ = self._send_params(url, method, list(all_params))
                         if base_status is not None and base_body is not None and \
-                                err not in base_body.lower():
+                                err not in normalize_body_text(base_body):
                             self.add_finding(
                                 "sqlerror", "Possible SQL injection error", "High", url,
                                 "Heuristic result: parameter '" + name + "' with an added single "
@@ -1841,7 +1976,10 @@ class Scanner:
         try:
             self._test_params(*target)
         except Exception as e:
-            print("[!] Active check error on %s: %s" % (redact_url(target[0]), redact_text(e)))
+            msg = "Active check error on %s: %s" % (redact_url(target[0]), redact_text(e))
+            with self.lock:
+                self.module_errors.append(msg)
+            print("[!] " + msg)
 
     # ------------------------------------------------------------- session
     def save_state(self, path=None):
@@ -1906,9 +2044,12 @@ class Scanner:
         }
         state["checksum"] = session_checksum(state)
         tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(state, fh)
-        os.replace(tmp, path)
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            os.replace(tmp, path)
+        except OSError as e:
+            raise ValueError("cannot write session file: %s" % (e.strerror or e))
 
     def load_state(self, path):
         """Load a saved session as UNTRUSTED input. The schema, format
@@ -2183,6 +2324,8 @@ class Scanner:
             self.deadline = time.monotonic() + self.max_time
         print("[*] Target: " + redact_url(self.base_url))
         print("[*] Scope: " + self.scope)
+        if self.allow_private:
+            print("[!] Private target mode enabled (--allow-private)")
         print("[*] Modules: " + ", ".join(m for m in MODULE_NAMES if m in self.modules))
         print("[*] Crawling pages ...")
         self.crawl()
@@ -2397,6 +2540,7 @@ def render_text(summary):
             summary["pages"], summary["forms"], summary.get("rejected_forms", 0),
             summary["requests"]),
         "Modules: " + ", ".join(summary.get("modules", [])),
+        "TLS status: " + str(summary.get("tls_status") or "n/a"),
         "Findings: %d" % len(summary["findings"]),
         "",
         "Configuration:",
@@ -2465,6 +2609,7 @@ def render_md(summary):
             summary["pages"], summary["forms"], summary.get("rejected_forms", 0),
             summary["requests"]),
         "- **Modules:** " + ", ".join(summary.get("modules", [])),
+        "- **TLS status:** " + str(summary.get("tls_status") or "n/a"),
         "- **Findings:** %d" % len(findings), "",
         "## Scan configuration", "",
         "| Option | Value |", "|---|---|",
@@ -2485,6 +2630,10 @@ def render_md(summary):
         lines += ["", "## Blocked requests", ""]
         for b in blocked:
             lines.append("- %s - %s" % (b.get("url", ""), b.get("reason", "")))
+    if summary.get("errors"):
+        lines += ["", "## Module errors", ""]
+        for e in summary["errors"]:
+            lines.append("- " + str(e))
     lines += ["", "## Findings", ""]
     if not findings:
         lines.append("No findings.")
@@ -2523,13 +2672,24 @@ def render_xml(summary):
              "  <forms>%d</forms>" % summary["forms"],
              "  <rejected_forms>%d</rejected_forms>" % summary.get("rejected_forms", 0),
              "  <requests>%d</requests>" % summary["requests"],
+             "  <stopped_by_time>%s</stopped_by_time>" % (
+                 "true" if summary.get("stopped_by_time") else "false"),
+             "  <stop_reason>%s</stop_reason>" % esc(summary.get("stop_reason") or ""),
+             "  <tls_status>%s</tls_status>" % esc(summary.get("tls_status") or ""),
              "  <config>"]
     for k, v in summary.get("config", {}).items():
         parts.append('    <item key="%s">%s</item>' % (esc(k), esc(v)))
     parts += ["  </config>", "  <urls>"]
     for u in summary.get("urls", []):
         parts.append("    <url>%s</url>" % esc(u))
-    parts += ["  </urls>", "  <findings>"]
+    parts += ["  </urls>", "  <blocked_requests>"]
+    for b in summary.get("blocked_requests", []):
+        parts.append('    <blocked url="%s" reason="%s"/>' % (
+            esc(b.get("url", "")), esc(b.get("reason", ""))))
+    parts += ["  </blocked_requests>", "  <errors>"]
+    for e in summary.get("errors", []):
+        parts.append("    <error>%s</error>" % esc(e))
+    parts += ["  </errors>", "  <findings>"]
     for f in sorted_findings(summary):
         parts += ["    <finding severity=\"%s\" status=\"%s\" confidence=\"%s\" module=\"%s\">" % (
                       esc(f["severity"]), esc(f.get("status", "")),
@@ -2577,13 +2737,7 @@ def is_local(url):
     parts = split_url_or_none(url)
     if parts is None:
         return False
-    host = parts["host"]
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    return is_local_host(parts["host"])
 
 
 def build_parser():
@@ -2654,6 +2808,8 @@ def build_parser():
                         help="Remove this parameter from crawled URLs")
     parser.add_argument("--swagger", action="store_true",
                         help="Read Swagger/OpenAPI docs and add their API paths as start URLs")
+    parser.add_argument("--sitemap", action="store_true",
+                        help="Read a scoped sitemap.xml and add its in-scope URLs as start URLs")
     parser.add_argument("--session", default=None, metavar="FILE",
                         help="Save scan state to FILE (for resume)")
     parser.add_argument("--resume", default=None, metavar="FILE",
@@ -2663,6 +2819,10 @@ def build_parser():
     parser.add_argument("--log", default=None, help="Also save the scan output to a log file")
     parser.add_argument("--authorized", action="store_true",
                         help="Confirm that you have permission to test this target")
+    parser.add_argument("--allow-private", action="store_true",
+                        help="Allow the target on a private (RFC1918/ULA) address that you own. "
+                             "Loopback targets (localhost, 127.x, ::1) work without this flag. "
+                             "Link-local, reserved and multicast addresses stay blocked.")
     return parser
 
 
@@ -2708,6 +2868,13 @@ def main(argv=None):
         return fail("--max-files-per-dir must be 1 or more")
     if args.concurrency < 1 or args.concurrency > 32:
         return fail("--concurrency must be between 1 and 32")
+    for opt_name, opt_val in (("--timeout", args.timeout), ("--delay", args.delay),
+                              ("--max-time", args.max_time),
+                              ("--max-attack-time", args.max_attack_time)):
+        if not math.isfinite(opt_val):
+            return fail(opt_name + " must be a finite number")
+    if args.auth_password is not None and args.auth_user is None:
+        return fail("--auth-password requires --auth-user")
 
     try:
         url = validate_target_url(args.url.strip())
@@ -2792,6 +2959,12 @@ def main(argv=None):
         return fail("invalid cookie: " + str(e))
 
     session_path = args.session or args.resume
+    if session_path:
+        if os.path.isdir(session_path):
+            return fail("session path is a directory: " + session_path)
+        sp_parent = os.path.dirname(os.path.abspath(session_path))
+        if not os.path.isdir(sp_parent):
+            return fail("session directory does not exist: " + sp_parent)
     config = {
         "url": redact_url(url),
         "scope": args.scope,
@@ -2811,9 +2984,11 @@ def main(argv=None):
         "concurrency": args.concurrency,
         "auth_type": auth_mode,
         "cookie_sent": bool(cookie),
+        "allow_private": bool(args.allow_private),
         "proxy": bool(args.proxy),
         "ssl_verify": not args.insecure,
         "swagger": bool(args.swagger),
+        "sitemap": bool(args.sitemap),
         "start_urls": [redact_url(u) for u in args.start],
         "excludes": list(args.exclude),
         "include_params": list(args.params),
@@ -2822,7 +2997,10 @@ def main(argv=None):
     }
 
     if args.log:
-        sys.stdout = Tee(args.log)
+        try:
+            sys.stdout = Tee(args.log)
+        except OSError as e:
+            return fail("could not open log file: %s" % redact_text(str(e)))
 
     try:
         scanner = Scanner(url, use_active=not args.passive_only, modules=modules,
@@ -2835,7 +3013,9 @@ def main(argv=None):
                           include_params=args.params, insecure=args.insecure, proxy=proxy,
                           digest_auth=digest_auth, concurrency=args.concurrency,
                           max_time=args.max_time, max_attack_time=args.max_attack_time,
-                          use_swagger=args.swagger, session_path=session_path, config=config)
+                          use_swagger=args.swagger, session_path=session_path,
+                          allow_private=args.allow_private, sitemap=args.sitemap,
+                          config=config)
     except ValueError as e:
         return fail(str(e))
 
@@ -2847,14 +3027,22 @@ def main(argv=None):
             return 2
         print("[*] Resumed session: " + args.resume)
 
-    summary = scanner.run()
+    try:
+        summary = scanner.run()
+    except ValueError as e:
+        print("Error: " + redact_text(str(e)))
+        return 2
 
     ext = {"html": ".html", "json": ".json", "txt": ".txt",
            "csv": ".csv", "md": ".md", "xml": ".xml"}[args.format]
     out = args.output or ("pigeon-report" + ext)
     content = RENDERERS[args.format](summary)
-    with open(out, "w", encoding="utf-8") as fh:
-        fh.write(content)
+    try:
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except OSError as e:
+        print("Error: could not write report: %s" % redact_text(str(e)))
+        return 2
     print("[+] Report written to: " + out)
     if args.format != "json":
         for f in sorted_findings(summary):
