@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PenTest Guide — Learn, Check, Report</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #0f1420;
+    --card: #161d2c;
+    --card2: #1c2538;
+    --line: #2a344a;
+    --text: #e6ebf5;
+    --muted: #93a1bd;
+    --accent: #4f8cff;
+    --green: #2ecc71;
+    --amber: #f5a623;
+    --red: #ff5c5c;
+  }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+    line-height: 1.55;
+  }
+  header {
+    padding: 28px 20px 18px;
+    border-bottom: 1px solid var(--line);
+    text-align: center;
+  }
+  header h1 { font-size: 26px; letter-spacing: 0.3px; }
+  header h1 span { color: var(--accent); }
+  header p { color: var(--muted); font-size: 14px; margin-top: 6px; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 20px; }
+  .tabs {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin: 18px 0 22px;
+  }
+  .tab {
+    background: var(--card);
+    border: 1px solid var(--line);
+    color: var(--muted);
+    padding: 9px 18px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .page { display: none; }
+  .page.active { display: block; }
+
+  /* Notice */
+  .notice {
+    background: rgba(245, 166, 35, 0.12);
+    border: 1px solid rgba(245, 166, 35, 0.45);
+    border-radius: 10px;
+    padding: 14px 16px;
+    font-size: 14px;
+    color: #ffd591;
+    margin-bottom: 20px;
+  }
+  .notice strong { color: var(--amber); }
+
+  /* Cards */
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 18px;
+  }
+  .card h3 { font-size: 16px; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+  .card p, .card li { color: var(--muted); font-size: 14px; }
+  .card ul { padding-left: 18px; margin-top: 8px; }
+  .card li { margin-bottom: 5px; }
+  .step {
+    display: inline-flex;
+    width: 24px; height: 24px;
+    align-items: center; justify-content: center;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff; font-size: 13px; font-weight: 700;
+    flex: 0 0 auto;
+  }
+  .card h4 { font-size: 15px; margin-bottom: 6px; }
+  .card .tag {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: var(--accent);
+    margin-bottom: 4px;
+  }
+
+  /* Checklist */
+  .progress-bar {
+    height: 10px;
+    background: var(--card2);
+    border-radius: 999px;
+    overflow: hidden;
+    margin: 6px 0 16px;
+  }
+  .progress-bar div { height: 100%; width: 0%; background: var(--green); transition: width 0.25s; }
+  .progress-label { font-size: 14px; color: var(--muted); margin-bottom: 2px; }
+  .group-title {
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--accent);
+    margin: 22px 0 8px;
+  }
+  .check-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 11px 14px;
+    margin-bottom: 7px;
+    cursor: pointer;
+    font-size: 14px;
+  }
+  .check-item:hover { border-color: var(--accent); }
+  .check-item input { margin-top: 3px; accent-color: var(--green); width: 16px; height: 16px; flex: 0 0 auto; }
+  .check-item.done span { color: var(--muted); text-decoration: line-through; }
+  .check-item small { display: block; color: var(--muted); font-size: 12px; }
+
+  /* Report */
+  label.field { display: block; font-size: 13px; color: var(--muted); margin: 14px 0 5px; font-weight: 600; }
+  input[type="text"], select, textarea {
+    width: 100%;
+    background: var(--card2);
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 14px;
+    font-family: inherit;
+  }
+  input[type="text"]:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  textarea { min-height: 80px; resize: vertical; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 600px) { .row { grid-template-columns: 1fr; } }
+  .btn {
+    border: none;
+    border-radius: 8px;
+    padding: 10px 18px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:hover { filter: brightness(1.1); }
+  .btn-ghost { background: var(--card2); color: var(--text); border: 1px solid var(--line); }
+  .btn-ghost:hover { border-color: var(--accent); }
+  .btn-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+  .findings-list { margin-top: 18px; }
+  .finding {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--accent);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin-bottom: 8px;
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    align-items: flex-start;
+  }
+  .finding .info { font-size: 14px; }
+  .finding .info strong { display: block; }
+  .finding .info span { color: var(--muted); font-size: 13px; }
+  .finding .sev { font-size: 11px; font-weight: 700; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; margin-left: 6px; }
+  .sev.Low { background: rgba(46, 204, 113, 0.18); color: var(--green); }
+  .sev.Medium { background: rgba(245, 166, 35, 0.18); color: var(--amber); }
+  .sev.High { background: rgba(255, 92, 92, 0.18); color: var(--red); }
+  .sev.Critical { background: rgba(255, 92, 92, 0.3); color: #ff8080; }
+  .finding button {
+    background: none; border: none; color: var(--muted);
+    cursor: pointer; font-size: 18px; line-height: 1;
+  }
+  .finding button:hover { color: var(--red); }
+  .empty { color: var(--muted); font-size: 14px; text-align: center; padding: 18px; border: 1px dashed var(--line); border-radius: 8px; }
+  footer { text-align: center; color: var(--muted); font-size: 12px; padding: 30px 20px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>PenTest <span>Guide</span></h1>
+  <p>Learn the basics. Check your steps. Write your report.</p>
+</header>
+
+<div class="wrap">
+
+  <div class="notice">
+    <strong>Sirf permission ke saath.</strong> Kisi system par test karne se pehle likhit permission (written authorization) lo.
+    Sirf apne system, apne lab, ya jiski aapko ijazat hai — usi par test karo. Ye tool sirf seekhne aur report banane ke liye hai.
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-page="learn">1. Learn</button>
+    <button class="tab" data-page="checklist">2. Checklist</button>
+    <button class="tab" data-page="report">3. Report</button>
+  </div>
+
+  <!-- LEARN -->
+  <section id="learn" class="page active">
+    <div class="grid">
+      <div class="card">
+        <span class="tag">Phase 1</span>
+        <h3><span class="step">1</span> Planning &amp; Permission</h3>
+        <p>Sabse pehla kaam: rules clear karna.</p>
+        <ul>
+          <li>Likha hua scope banao (kaunse IP, domain, app).</li>
+          <li>Permission letter ya contract sign karao.</li>
+          <li>Time window tay karo.</li>
+          <li>Emergency contact rakhna.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="tag">Phase 2</span>
+        <h3><span class="step">2</span> Recon (Information Gathering)</h3>
+        <p>Target ke baare mein public info jama karo.</p>
+        <ul>
+          <li>Whois, DNS records, subdomains.</li>
+          <li>Public job posts aur company info.</li>
+          <li>Technology stack pehchano.</li>
+          <li>Sirf public, legal sources use karo.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="tag">Phase 3</span>
+        <h3><span class="step">3</span> Scanning &amp; Enumeration</h3>
+        <p>Open ports, services aur version dhoondo.</p>
+        <ul>
+          <li>Port scan (Nmap jaise tools se) apne scope par.</li>
+          <li>Service aur version notes banao.</li>
+          <li>Known weak configurations dhundo.</li>
+          <li>Har finding ka screenshot/notes rakho.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="tag">Phase 4</span>
+        <h3><span class="step">4</span> Exploitation (Safe &amp; Controlled)</h3>
+        <p>Sirf approved lab ya scope mein, aur dhyan se.</p>
+        <ul>
+          <li>Pehle low-impact checks karo.</li>
+          <li>Koi real damage na ho — data save karo.</li>
+          <li>Har step ka time aur victim system note karo.</li>
+          <li>Shak ho to ruk jao aur report karo.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="tag">Phase 5</span>
+        <h3><span class="step">5</span> Post-Exploitation Notes</h3>
+        <p>Impact samjho, par hadd mein raho.</p>
+        <ul>
+          <li>Kya access mila, wo note karo.</li>
+          <li>Sensitive data ko delete na karo, sirf proof lo.</li>
+          <li>Clean up karo (test files hatao).</li>
+        </ul>
+      </div>
+      <div class="card">
+        <span class="tag">Phase 6</span>
+        <h3><span class="step">6</span> Reporting</h3>
+        <p>Ye sabse important part hai.</p>
+        <ul>
+          <li>Har finding: title, severity, steps, proof, fix.</li>
+          <li>Simple language mein likho.</li>
+          <li>Risk aur business impact batao.</li>
+          <li>Fix ke saath priority do.</li>
+        </ul>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h3>Kaam ke tools (sirf apne lab mein)</h3>
+      <p>Ye jaanna bahut zaroori hai:</p>
+      <ul>
+        <li><strong>Nmap</strong> — port aur network scan.</li>
+        <li><strong>Burp Suite / OWASP ZAP</strong> — web app request dekhna aur test karna.</li>
+        <li><strong>Wireshark</strong> — network traffic dekhna.</li>
+        <li><strong>Kali Linux / Parrot OS</strong> — practice ke liye OS.</li>
+        <li><strong>TryHackMe / Hack The Box</strong> — legal labs jahan aap seekh sakte ho.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- CHECKLIST -->
+  <section id="checklist" class="page">
+    <div class="progress-label">Progress: <strong id="progressText">0 / 0 done</strong></div>
+    <div class="progress-bar"><div id="progressFill"></div></div>
+    <div id="checklistRoot"></div>
+    <div class="btn-row">
+      <button class="btn btn-ghost" id="resetChecklist">Reset checklist</button>
+    </div>
+  </section>
+
+  <!-- REPORT -->
+  <section id="report" class="page">
+    <div class="card">
+      <h3>New Finding</h3>
+      <label class="field" for="fTitle">Finding title</label>
+      <input type="text" id="fTitle" placeholder="e.g. Weak SSH password on 10.0.0.5">
+
+      <div class="row">
+        <div>
+          <label class="field" for="fSeverity">Severity</label>
+          <select id="fSeverity">
+            <option>Low</option>
+            <option selected>Medium</option>
+            <option>High</option>
+            <option>Critical</option>
+          </select>
+        </div>
+        <div>
+          <label class="field" for="fTarget">Target / Asset</label>
+          <input type="text" id="fTarget" placeholder="e.g. 10.0.0.5 or app.example.com">
+        </div>
+      </div>
+
+      <label class="field" for="fDesc">Description (kya mila)</label>
+      <textarea id="fDesc" placeholder="Example: SSH service allows login with a common password. I found it in 2 tries."></textarea>
+
+      <label class="field" for="fFix">Fix recommendation (kaise theek karein)</label>
+      <textarea id="fFix" placeholder="Example: Disable password login. Use SSH keys only."></textarea>
+
+      <div class="btn-row">
+        <button class="btn btn-primary" id="addFinding">Add finding</button>
+        <button class="btn btn-ghost" id="downloadReport">Download report (.md)</button>
+        <button class="btn btn-ghost" id="clearReport">Clear all</button>
+      </div>
+    </div>
+
+    <div class="findings-list" id="findingsList"></div>
+  </section>
+
+</div>
+
+<footer>Made for learning and authorized testing only.</footer>
+
+<script>
+(function () {
+  "use strict";
+
+  // ---------- Tabs ----------
+  var tabs = document.querySelectorAll(".tab");
+  var pages = document.querySelectorAll(".page");
+  tabs.forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      tabs.forEach(function (t) { t.classList.remove("active"); });
+      pages.forEach(function (p) { p.classList.remove("active"); });
+      tab.classList.add("active");
+      document.getElementById(tab.dataset.page).classList.add("active");
+    });
+  });
+
+  // ---------- Checklist ----------
+  var CHECKLIST = [
+    { group: "Scope & Permission", items: [
+      { id: "c1", text: "Written authorization / permission letter signed" },
+      { id: "c2", text: "Scope list confirmed (IPs, domains, apps)" },
+      { id: "c3", text: "Test time window agreed" },
+      { id: "c4", text: "Emergency contact available" }
+    ]},
+    { group: "Recon", items: [
+      { id: "c5", text: "Whois and DNS records collected" },
+      { id: "c6", text: "Subdomains and public info listed" },
+      { id: "c7", text: "Technology stack noted" }
+    ]},
+    { group: "Scanning", items: [
+      { id: "c8", text: "Port scan done on in-scope targets only" },
+      { id: "c9", text: "Service versions documented" },
+      { id: "c10", text: "Screenshots and notes saved" }
+    ]},
+    { group: "Testing", items: [
+      { id: "c11", text: "Low-impact checks done first" },
+      { id: "c12", text: "No critical data changed or deleted" },
+      { id: "c13", text: "All test activity logged with time" }
+    ]},
+    { group: "Report & Cleanup", items: [
+      { id: "c14", text: "All findings have severity, steps and fix" },
+      { id: "c15", text: "Test files cleaned up" },
+      { id: "c16", text: "Report sent to the authorized contact" }
+    ]}
+  ];
+
+  var storageKey = "pentest-checklist-v1";
+  var state = {};
+  try { state = JSON.parse(localStorage.getItem(storageKey)) || {}; } catch (e) { state = {}; }
+
+  var root = document.getElementById("checklistRoot");
+  CHECKLIST.forEach(function (grp) {
+    var title = document.createElement("div");
+    title.className = "group-title";
+    title.textContent = grp.group;
+    root.appendChild(title);
+
+    grp.items.forEach(function (item) {
+      var label = document.createElement("label");
+      label.className = "check-item";
+      var box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = !!state[item.id];
+      box.addEventListener("change", function () {
+        state[item.id] = box.checked;
+        label.classList.toggle("done", box.checked);
+        save();
+        updateProgress();
+      });
+      label.classList.toggle("done", box.checked);
+      var span = document.createElement("span");
+      span.textContent = item.text;
+      label.appendChild(box);
+      label.appendChild(span);
+      root.appendChild(label);
+    });
+  });
+
+  function totalItems() {
+    return CHECKLIST.reduce(function (n, g) { return n + g.items.length; }, 0);
+  }
+
+  function save() {
+    try { localStorage.setItem(storageKey, JSON.stringify(state)); } catch (e) {}
+  }
+
+  function updateProgress() {
+    var total = totalItems();
+    var done = 0;
+    CHECKLIST.forEach(function (g) {
+      g.items.forEach(function (item) { if (state[item.id]) done++; });
+    });
+    document.getElementById("progressText").textContent = done + " / " + total + " done";
+    document.getElementById("progressFill").style.width = (total ? (done / total) * 100 : 0) + "%";
+  }
+
+  document.getElementById("resetChecklist").addEventListener("click", function () {
+    state = {};
+    save();
+    root.querySelectorAll("input[type=checkbox]").forEach(function (box) {
+      box.checked = false;
+      box.parentElement.classList.remove("done");
+    });
+    updateProgress();
+  });
+
+  updateProgress();
+
+  // ---------- Report ----------
+  var reportKey = "pentest-report-v1";
+  var findings = [];
+  try { findings = JSON.parse(localStorage.getItem(reportKey)) || []; } catch (e) { findings = []; }
+
+  var listEl = document.getElementById("findingsList");
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function renderFindings() {
+    listEl.innerHTML = "";
+    if (!findings.length) {
+      var empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "Abhi koi finding nahi. Upar form bharo aur 'Add finding' dabao.";
+      listEl.appendChild(empty);
+      return;
+    }
+    findings.forEach(function (f, i) {
+      var row = document.createElement("div");
+      row.className = "finding";
+      var info = document.createElement("div");
+      info.className = "info";
+      info.innerHTML = "<strong>" + esc(f.title) + '<span class="sev ' + esc(f.severity) + '">' + esc(f.severity) + "</span></strong>" +
+        "<span>Target: " + esc(f.target || "—") + "</span>";
+      if (f.desc) {
+        var d = document.createElement("p");
+        d.textContent = f.desc;
+        d.style.marginTop = "6px";
+        d.style.color = "var(--text)";
+        info.appendChild(d);
+      }
+      if (f.fix) {
+        var x = document.createElement("p");
+        x.textContent = "Fix: " + f.fix;
+        x.style.marginTop = "4px";
+        x.style.color = "var(--muted)";
+        info.appendChild(x);
+      }
+      var del = document.createElement("button");
+      del.title = "Delete finding";
+      del.textContent = "\u00d7";
+      del.addEventListener("click", function () {
+        findings.splice(i, 1);
+        saveReport();
+        renderFindings();
+      });
+      row.appendChild(info);
+      row.appendChild(del);
+      listEl.appendChild(row);
+    });
+  }
+
+  function saveReport() {
+    try { localStorage.setItem(reportKey, JSON.stringify(findings)); } catch (e) {}
+  }
+
+  document.getElementById("addFinding").addEventListener("click", function () {
+    var title = document.getElementById("fTitle").value.trim();
+    if (!title) { alert("Finding ka title likho."); return; }
+    findings.push({
+      title: title,
+      severity: document.getElementById("fSeverity").value,
+      target: document.getElementById("fTarget").value.trim(),
+      desc: document.getElementById("fDesc").value.trim(),
+      fix: document.getElementById("fFix").value.trim()
+    });
+    saveReport();
+    document.getElementById("fTitle").value = "";
+    document.getElementById("fTarget").value = "";
+    document.getElementById("fDesc").value = "";
+    document.getElementById("fFix").value = "";
+    renderFindings();
+  });
+
+  document.getElementById("clearReport").addEventListener("click", function () {
+    if (!findings.length) return;
+    if (confirm("Saari findings delete karni hain?")) {
+      findings = [];
+      saveReport();
+      renderFindings();
+    }
+  });
+
+  document.getElementById("downloadReport").addEventListener("click", function () {
+    if (!findings.length) { alert("Pehle koi finding add karo."); return; }
+    var lines = ["# Penetration Test Report", ""];
+    findings.forEach(function (f, i) {
+      lines.push("## " + (i + 1) + ". " + f.title);
+      lines.push("- **Severity:** " + f.severity);
+      lines.push("- **Target:** " + (f.target || "—"));
+      lines.push("");
+      lines.push("**Description:** " + (f.desc || "—"));
+      lines.push("");
+      lines.push("**Fix recommendation:** " + (f.fix || "—"));
+      lines.push("");
+    });
+    var blob = new Blob([lines.join("\n")], { type: "text/markdown" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "pentest-report.md";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
+  renderFindings();
+})();
+</script>
+</body>
+</html>

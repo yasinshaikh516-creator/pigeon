@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+wapiti-lite-report.html
+wapiti-lite-report.json
+wapiti-lite-report.txt
+report.html
+report.json
+*.log
