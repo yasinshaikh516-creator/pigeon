@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
-Pigeon - a small, safe web vulnerability scanner.
+Pigeon - a safe web vulnerability scanner.
 
-It crawls a website that you are allowed to test, runs safe checks
-(security headers, cookies, info disclosure, reflected input, SQL errors)
-and writes an HTML or JSON report.
+It crawls a website that you are allowed to test, runs detection checks
+and writes an HTML, JSON or text report.
 
 Only test a website when you have written permission.
 Localhost (your own computer) is always allowed.
@@ -24,10 +23,28 @@ import urllib.request
 from collections import deque
 from html.parser import HTMLParser
 
-USER_AGENT = "Pigeon/1.0 (educational scanner)"
+USER_AGENT = "Pigeon/2.0 (educational scanner)"
 DEFAULT_MAX_PAGES = 25
 REQUEST_DELAY = 0.2
 MAX_BODY = 800_000
+
+# name, kind, description
+MODULES = [
+    ("headers", "passive", "Security headers check"),
+    ("cookies", "passive", "Cookie flag check"),
+    ("info", "passive", "Server and tech header leak"),
+    ("cleartext", "passive", "Plain HTTP and password over HTTP"),
+    ("comments", "passive", "Suspicious HTML comments"),
+    ("csrf", "passive", "POST forms without CSRF token"),
+    ("robots", "passive", "robots.txt path exposure"),
+    ("methods", "active", "Allowed HTTP methods and TRACE"),
+    ("backup", "active", "Common backup and config files"),
+    ("listing", "active", "Directory listing"),
+    ("cors", "active", "CORS misconfiguration"),
+    ("reflection", "active", "Reflected input (XSS sign)"),
+    ("sqlerror", "active", "SQL error (SQL injection sign)"),
+]
+MODULE_NAMES = [m[0] for m in MODULES]
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +76,7 @@ def http_request(url, method="GET", data=None, timeout=10, headers=None):
         charset = e.headers.get_content_charset() if e.headers else "utf-8"
         text = body.decode(charset or "utf-8", "replace")
         return e.code, e.headers, (e.headers.get_all("Set-Cookie") if e.headers else []) or [], text, url
-    except Exception as e:
+    except Exception:
         return None, {}, [], "", url
 
 
@@ -123,14 +140,16 @@ def normalize_url(base, href):
 
 
 # ---------------------------------------------------------------------------
-# Findings
+# Scanner
 # ---------------------------------------------------------------------------
 
 class Scanner:
-    def __init__(self, base_url, use_active=False, max_pages=DEFAULT_MAX_PAGES, delay=REQUEST_DELAY):
+    def __init__(self, base_url, use_active=True, modules=None,
+                 max_pages=DEFAULT_MAX_PAGES, delay=REQUEST_DELAY):
         self.base_url = base_url
-        self.base_host = urllib.parse.urlparse(base_url).netloc.lower()
-        self.use_active = use_active
+        parsed = urllib.parse.urlparse(base_url)
+        self.base_host = parsed.netloc.lower()
+        self.base_prefix = parsed.path if parsed.path.endswith("/") else parsed.path.rsplit("/", 1)[0] + "/"
         self.max_pages = max_pages
         self.delay = delay
         self.findings = []
@@ -138,13 +157,22 @@ class Scanner:
         self.pages = []
         self.forms = []
         self.requests_sent = 0
+        self.modules = set(modules or MODULE_NAMES)
+        if not use_active:
+            for name, kind, _ in MODULES:
+                if kind == "active":
+                    self.modules.discard(name)
 
-    def add_finding(self, title, severity, url, detail, fix, key=None):
-        k = key or (title, url)
+    def on(self, module):
+        return module in self.modules
+
+    def add_finding(self, module, title, severity, url, detail, fix, key=None):
+        k = (module, key or title, url)
         if k in self.seen_checks:
             return
         self.seen_checks.add(k)
         self.findings.append({
+            "module": module,
             "title": title,
             "severity": severity,
             "url": url,
@@ -152,11 +180,11 @@ class Scanner:
             "fix": fix,
         })
 
-    def request(self, url, method="GET", data=None):
+    def request(self, url, method="GET", data=None, headers=None):
         self.requests_sent += 1
         if self.delay:
             time.sleep(self.delay)
-        return http_request(url, method=method, data=data)
+        return http_request(url, method=method, data=data, headers=headers)
 
     # ------------------------------------------------------------------ crawl
     def crawl(self):
@@ -184,87 +212,278 @@ class Scanner:
                 nxt = normalize_url(final_url, href)
                 if not nxt:
                     continue
-                if urllib.parse.urlparse(nxt).netloc.lower() != self.base_host:
+                p = urllib.parse.urlparse(nxt)
+                if p.netloc.lower() != self.base_host:
+                    continue
+                if not p.path.startswith(self.base_prefix) and p.path not in ("", "/"):
                     continue
                 if nxt not in visited and len(queue) + len(visited) < self.max_pages * 3:
                     queue.append(nxt)
 
-    # ------------------------------------------------------------- passive checks
+    # ----------------------------------------------------------- headers module
     def check_headers(self):
         for page in self.pages:
             h = {k.lower(): v for k, v in page["headers"].items()}
             url = page["url"]
             if "x-content-type-options" not in h:
                 self.add_finding(
-                    "Missing X-Content-Type-Options header", "Low", url,
+                    "headers", "Missing X-Content-Type-Options header", "Low", url,
                     "The response does not send X-Content-Type-Options: nosniff. "
                     "Browsers may guess the file type.",
                     "Add the header: X-Content-Type-Options: nosniff",
                 )
             if "x-frame-options" not in h and "content-security-policy" not in h:
                 self.add_finding(
-                    "Missing clickjacking protection header", "Medium", url,
+                    "headers", "Missing clickjacking protection header", "Medium", url,
                     "Neither X-Frame-Options nor Content-Security-Policy frame-ancestors is set. "
                     "The page can be placed inside a frame on another site.",
                     "Add X-Frame-Options: DENY or a CSP frame-ancestors rule.",
                 )
             if "content-security-policy" not in h:
                 self.add_finding(
-                    "Missing Content-Security-Policy header", "Medium", url,
+                    "headers", "Missing Content-Security-Policy header", "Medium", url,
                     "No Content-Security-Policy header is set. CSP reduces script injection risk.",
                     "Add a Content-Security-Policy header that allows only trusted sources.",
                 )
             if "referrer-policy" not in h:
                 self.add_finding(
-                    "Missing Referrer-Policy header", "Low", url,
+                    "headers", "Missing Referrer-Policy header", "Low", url,
                     "No Referrer-Policy header is set. Full URLs may leak to other sites.",
                     "Add Referrer-Policy: strict-origin-when-cross-origin",
                 )
             if page["url"].lower().startswith("https://") and "strict-transport-security" not in h:
                 self.add_finding(
-                    "Missing Strict-Transport-Security header", "Medium", url,
+                    "headers", "Missing Strict-Transport-Security header", "Medium", url,
                     "HTTPS page has no HSTS header. A browser may use plain HTTP later.",
                     "Add Strict-Transport-Security: max-age=31536000; includeSubDomains",
                 )
-            if page["url"].lower().startswith("http://"):
-                self.add_finding(
-                    "Page uses plain HTTP", "Medium", url,
-                    "The page is served over HTTP without encryption.",
-                    "Use HTTPS for all pages.",
-                )
+
+    # --------------------------------------------------------- cookies module
+    def check_cookies(self):
+        for page in self.pages:
+            for cookie in page["cookies"]:
+                lc = cookie.lower()
+                name = cookie.split("=")[0].strip()
+                if "secure" not in lc and page["url"].lower().startswith("https://"):
+                    self.add_finding(
+                        "cookies", "Cookie without Secure flag", "Medium", page["url"],
+                        "Cookie '" + name + "' is set without the Secure attribute.",
+                        "Add the Secure flag to the cookie.",
+                    )
+                if "httponly" not in lc:
+                    self.add_finding(
+                        "cookies", "Cookie without HttpOnly flag", "Medium", page["url"],
+                        "Cookie '" + name + "' can be read by JavaScript.",
+                        "Add the HttpOnly flag to the cookie.",
+                    )
+                if "samesite" not in lc:
+                    self.add_finding(
+                        "cookies", "Cookie without SameSite attribute", "Low", page["url"],
+                        "Cookie '" + name + "' has no SameSite attribute.",
+                        "Add SameSite=Lax or SameSite=Strict to the cookie.",
+                    )
+
+    # ------------------------------------------------------------ info module
+    def check_info(self):
+        for page in self.pages:
+            h = {k.lower(): v for k, v in page["headers"].items()}
             server = h.get("server", "")
             if server and re.search(r"\d", server):
                 self.add_finding(
-                    "Server header shows version information", "Low", url,
+                    "info", "Server header shows version information", "Low", page["url"],
                     "Server header: " + server + ". Exact version helps attackers pick exploits.",
                     "Hide or generalize the Server header.",
                 )
             xpb = h.get("x-powered-by")
             if xpb:
                 self.add_finding(
-                    "X-Powered-By header shows technology", "Low", url,
+                    "info", "X-Powered-By header shows technology", "Low", page["url"],
                     "X-Powered-By header: " + xpb,
                     "Remove the X-Powered-By header.",
                 )
-            for cookie in page["cookies"]:
-                lc = cookie.lower()
-                cookie_name = cookie.split("=")[0].strip()
-                if "secure" not in lc and page["url"].lower().startswith("https://"):
+
+    # ------------------------------------------------------- cleartext module
+    def check_cleartext(self):
+        for page in self.pages:
+            if page["url"].lower().startswith("http://"):
+                self.add_finding(
+                    "cleartext", "Page uses plain HTTP", "Medium", page["url"],
+                    "The page is served over HTTP without encryption.",
+                    "Use HTTPS for all pages.",
+                )
+        for form in self.forms:
+            has_password = any(i["type"] == "password" for i in form["inputs"])
+            if has_password and form["page"].lower().startswith("http://"):
+                self.add_finding(
+                    "cleartext", "Password field on HTTP page", "High", form["page"],
+                    "The form on this page has a password field and the page uses plain HTTP.",
+                    "Serve the form over HTTPS only.",
+                )
+
+    # -------------------------------------------------------- comments module
+    def check_comments(self):
+        keywords = ("todo", "fixme", "password", "passwd", "secret", "api_key",
+                    "apikey", "debug", "admin", "token", "hack", "bug")
+        for page in self.pages:
+            for m in re.finditer(r"<!--(.*?)-->", page["body"], re.DOTALL):
+                comment = " ".join(m.group(1).split())
+                if not comment:
+                    continue
+                lc = comment.lower()
+                hit = [k for k in keywords if k in lc]
+                if hit:
+                    snippet = comment[:140] + ("..." if len(comment) > 140 else "")
                     self.add_finding(
-                        "Cookie without Secure flag", "Medium", url,
-                        "Cookie '" + cookie_name + "' is set without the Secure attribute.",
-                        "Add the Secure flag to the cookie.",
-                    )
-                if "httponly" not in lc:
-                    self.add_finding(
-                        "Cookie without HttpOnly flag", "Medium", url,
-                        "Cookie '" + cookie_name + "' can be read by JavaScript.",
-                        "Add the HttpOnly flag to the cookie.",
+                        "comments", "Suspicious HTML comment", "Low", page["url"],
+                        "Comment contains keyword '" + hit[0] + "': " + snippet,
+                        "Remove developer comments from production pages.",
                     )
 
-    # -------------------------------------------------------------- active checks
+    # ------------------------------------------------------------ csrf module
+    def check_csrf(self):
+        token_hint = ("token", "csrf", "nonce", "authenticity", "_token", "requestverification")
+        for form in self.forms:
+            if form["method"] != "POST":
+                continue
+            names = [i["name"].lower() for i in form["inputs"]]
+            if not any(any(h in n for h in token_hint) for n in names):
+                self.add_finding(
+                    "csrf", "POST form may lack CSRF token", "Medium", form["action_url"],
+                    "Form fields: " + ", ".join(names) + ". No hidden token field was found.",
+                    "Add a per-session CSRF token and check it on the server.",
+                )
+
+    # ---------------------------------------------------------- robots module
+    def check_robots(self):
+        url = urllib.parse.urljoin(self.base_url, "/robots.txt")
+        status, _, _, body, _ = self.request(url)
+        if status != 200 or not body:
+            return
+        disallow = []
+        for line in body.splitlines():
+            line = line.strip()
+            if line.lower().startswith("disallow:") and len(line) > 10:
+                disallow.append(line.split(":", 1)[1].strip())
+        if disallow:
+            listed = ", ".join(disallow[:5])
+            self.add_finding(
+                "robots", "robots.txt reveals paths", "Low", url,
+                "robots.txt lists " + str(len(disallow)) + " disallowed path(s): " + listed +
+                ". These paths may point to admin or hidden areas.",
+                "Do not rely on robots.txt to hide sensitive areas. Protect them with auth.",
+                key="robots-paths",
+            )
+
+    # --------------------------------------------------------- methods module
+    def check_methods(self):
+        status, headers, _, _, _ = self.request(self.base_url, method="OPTIONS")
+        if status is None:
+            return
+        allow = ""
+        for k, v in headers.items():
+            if k.lower() == "allow":
+                allow = v
+                break
+        if not allow:
+            return
+        methods = [m.strip().upper() for m in allow.split(",") if m.strip()]
+        if "TRACE" in methods:
+            self.add_finding(
+                "methods", "HTTP TRACE method enabled", "Medium", self.base_url,
+                "The server allows the TRACE method. It can help cross-site tracing attacks.",
+                "Disable the TRACE method on the web server.",
+            )
+        risky = [m for m in methods if m in ("PUT", "DELETE", "PATCH")]
+        if risky:
+            self.add_finding(
+                "methods", "Risky HTTP methods allowed", "Low", self.base_url,
+                "The server allows: " + ", ".join(risky) + ". Check that auth protects them.",
+                "Allow only GET, HEAD and POST if the app does not need PUT, DELETE or PATCH.",
+            )
+
+    # ---------------------------------------------------------- backup module
+    def check_backup(self):
+        targets = [
+            (".env", "High", "env"),
+            (".git/HEAD", "High", "githead"),
+            (".git/config", "High", "gitconfig"),
+            ("backup.zip", "Medium", "zip"),
+            ("backup.sql", "Medium", "sql"),
+            ("db.sql", "Medium", "sql"),
+            ("config.php.bak", "Medium", "phpbak"),
+            ("web.config.bak", "Medium", "webconfig"),
+        ]
+        base = urllib.parse.urljoin(self.base_url, self.base_prefix)
+        for path, severity, kind in targets:
+            url = urllib.parse.urljoin(base, path)
+            status, headers, _, body, _ = self.request(url, headers={"Range": "bytes=0-8191"})
+            if status not in (200, 206) or not body:
+                continue
+            hit = False
+            if kind == "env":
+                hit = bool(re.search(r"(?m)^[A-Z][A-Z0-9_]{2,}=.+", body))
+            elif kind == "githead":
+                hit = body.lstrip().startswith("ref:")
+            elif kind == "gitconfig":
+                hit = "[core]" in body
+            elif kind == "zip":
+                hit = body.startswith("PK")
+            elif kind == "sql":
+                hit = ("CREATE TABLE" in body.upper()) or ("INSERT INTO" in body.upper())
+            elif kind == "phpbak":
+                hit = "<?php" in body
+            elif kind == "webconfig":
+                hit = "<configuration" in body
+            if hit:
+                self.add_finding(
+                    "backup", "Exposed file: " + path, severity, url,
+                    "The file " + path + " can be downloaded without login. "
+                    "It may contain secrets, source code or data.",
+                    "Remove backup and config files from the web root. Block dotfiles in the server.",
+                )
+
+    # --------------------------------------------------------- listing module
+    def check_listing(self):
+        for page in self.pages:
+            body = page["body"]
+            if "Index of /" in body or "Directory listing for" in body or "Directory Listing For" in body:
+                self.add_finding(
+                    "listing", "Directory listing enabled", "Medium", page["url"],
+                    "The page shows a list of files in the folder.",
+                    "Turn off directory listing in the web server configuration.",
+                )
+
+    # ------------------------------------------------------------ cors module
+    def check_cors(self):
+        origin = "https://pigeon-check.example"
+        status, headers, _, _, _ = self.request(self.base_url, headers={"Origin": origin})
+        if status is None:
+            return
+        h = {k.lower(): v for k, v in headers.items()}
+        acao = h.get("access-control-allow-origin", "")
+        acac = h.get("access-control-allow-credentials", "").lower()
+        if acao == origin and acac == "true":
+            self.add_finding(
+                "cors", "CORS allows any origin with credentials", "High", self.base_url,
+                "The server reflects the Origin header and allows credentials.",
+                "Allow only trusted origins in CORS and do not use wildcard with credentials.",
+            )
+        elif acao == origin:
+            self.add_finding(
+                "cors", "CORS reflects any origin", "Medium", self.base_url,
+                "The server reflects the Origin header in Access-Control-Allow-Origin.",
+                "Allow only trusted origins in CORS.",
+            )
+        elif acao == "*" and acac == "true":
+            self.add_finding(
+                "cors", "CORS wildcard with credentials", "High", self.base_url,
+                "Access-Control-Allow-Origin is * and credentials are allowed.",
+                "Use an explicit origin list with credentials.",
+            )
+
+    # ------------------------------------------------- active param testing
     def _marker(self):
-        return "wpt" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(8))
+        return "pgn" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(8))
 
     def _check_sql_error(self, body):
         patterns = [
@@ -278,7 +497,6 @@ class Scanner:
             "ora-00933",
             "postgresql query failed",
             "quoted string not properly terminated",
-            "odoo server error",
         ]
         lb = body.lower()
         for p in patterns:
@@ -286,56 +504,55 @@ class Scanner:
                 return p
         return None
 
-    def _test_params(self, url, method, params, page_body):
-        """Send one harmless test payload for each parameter. params = [(name, value)]."""
+    def _test_params(self, url, method, params):
         for idx, (name, value) in enumerate(params):
             if not name:
                 continue
-            # Reflected input test
-            token = self._marker()
-            probe = token + "'\""
-            test = list(params)
-            test[idx] = (name, probe)
-            if method == "GET":
-                query = urllib.parse.urlencode(test)
-                target = urllib.parse.urlunparse(
-                    urllib.parse.urlparse(url)._replace(query=query)
-                )
-                status, _, _, body, _ = self.request(target)
-            else:
-                status, _, _, body, _ = self.request(url, method="POST", data=test)
-            if status is None or not body:
-                continue
-            if probe in body:
-                self.add_finding(
-                    "Reflected input found (possible XSS)", "High", url,
-                    "Parameter '" + name + "' is reflected unescaped (" + probe + "). "
-                    "Check this by hand for cross-site scripting.",
-                    "Encode all output and validate input on the server.",
-                )
-            # SQL error test
-            test2 = list(params)
-            test2[idx] = (name, str(value) + "'")
-            if method == "GET":
-                query = urllib.parse.urlencode(test2)
-                target = urllib.parse.urlunparse(
-                    urllib.parse.urlparse(url)._replace(query=query)
-                )
-                status, _, _, body, _ = self.request(target)
-            else:
-                status, _, _, body, _ = self.request(url, method="POST", data=test2)
-            if status is None or not body:
-                continue
-            err = self._check_sql_error(body)
-            if err:
-                self.add_finding(
-                    "Possible SQL injection error", "High", url,
-                    "Parameter '" + name + "' with a single quote caused a database error: " + err,
-                    "Use parameterized queries and hide detailed database errors.",
-                )
+            if self.on("reflection"):
+                token = self._marker()
+                probe = token + "'\""
+                test = list(params)
+                test[idx] = (name, probe)
+                if method == "GET":
+                    query = urllib.parse.urlencode(test)
+                    target = urllib.parse.urlunparse(
+                        urllib.parse.urlparse(url)._replace(query=query)
+                    )
+                    status, _, _, body, _ = self.request(target)
+                else:
+                    status, _, _, body, _ = self.request(url, method="POST", data=test)
+                if status is not None and body and probe in body:
+                    self.add_finding(
+                        "reflection", "Reflected input found (possible XSS)", "High", url,
+                        "Parameter '" + name + "' is reflected unescaped. "
+                        "Check this by hand for cross-site scripting.",
+                        "Encode all output and validate input on the server.",
+                        key="reflect-" + name,
+                    )
+            if self.on("sqlerror"):
+                test2 = list(params)
+                test2[idx] = (name, str(value) + "'")
+                if method == "GET":
+                    query = urllib.parse.urlencode(test2)
+                    target = urllib.parse.urlunparse(
+                        urllib.parse.urlparse(url)._replace(query=query)
+                    )
+                    status, _, _, body, _ = self.request(target)
+                else:
+                    status, _, _, body, _ = self.request(url, method="POST", data=test2)
+                if status is not None and body:
+                    err = self._check_sql_error(body)
+                    if err:
+                        self.add_finding(
+                            "sqlerror", "Possible SQL injection error", "High", url,
+                            "Parameter '" + name + "' with a single quote caused a database error: " + err,
+                            "Use parameterized queries and hide detailed database errors.",
+                            key="sql-" + name,
+                        )
 
-    def check_active(self):
-        # 1) URL query parameters
+    def check_active_params(self):
+        if not (self.on("reflection") or self.on("sqlerror")):
+            return
         done_urls = set()
         for page in self.pages:
             parsed = urllib.parse.urlparse(page["url"])
@@ -346,8 +563,7 @@ class Scanner:
             if key in done_urls:
                 continue
             done_urls.add(key)
-            self._test_params(page["url"], "GET", params, page["body"])
-        # 2) Forms
+            self._test_params(page["url"], "GET", params)
         for form in self.forms[:30]:
             action = form["action_url"]
             method = form["method"]
@@ -356,29 +572,55 @@ class Scanner:
             params = [(i["name"], i["value"]) for i in form["inputs"]
                       if i["type"] not in ("submit", "button", "file", "image")]
             if params:
-                self._test_params(action, method, params, page["body"])
+                self._test_params(action, method, params)
 
     # --------------------------------------------------------------------- run
     def run(self):
         print("[*] Target: " + self.base_url)
+        print("[*] Modules: " + ", ".join(m for m in MODULE_NAMES if m in self.modules))
         print("[*] Crawling pages ...")
         self.crawl()
         print("[*] Pages found: %d, forms found: %d" % (len(self.pages), len(self.forms)))
-        print("[*] Running passive checks ...")
-        self.check_headers()
-        if self.use_active:
-            print("[*] Running active checks (safe mode) on URLs and forms ...")
-            self.check_active()
-        else:
-            print("[*] Active checks skipped (use --active to enable).")
+
+        runners = [
+            ("headers", self.check_headers),
+            ("cookies", self.check_cookies),
+            ("info", self.check_info),
+            ("cleartext", self.check_cleartext),
+            ("comments", self.check_comments),
+            ("csrf", self.check_csrf),
+            ("robots", self.check_robots),
+            ("methods", self.check_methods),
+            ("backup", self.check_backup),
+            ("listing", self.check_listing),
+            ("cors", self.check_cors),
+            ("reflection", self.check_active_params),
+            ("sqlerror", self.check_active_params),
+        ]
+        done = set()
+        for name, fn in runners:
+            if not self.on(name):
+                continue
+            if fn == self.check_active_params:
+                if "params" in done:
+                    continue
+                done.add("params")
+                print("[*] Running active checks (safe mode) on URLs and forms ...")
+            else:
+                print("[*] Module: " + name)
+            fn()
         print("[*] Done. Findings: %d" % len(self.findings))
         return self.report()
 
     def report(self):
-        summary = {"target": self.base_url, "pages": len(self.pages),
-                   "forms": len(self.forms), "requests": self.requests_sent,
-                   "findings": self.findings}
-        return summary
+        return {
+            "target": self.base_url,
+            "pages": len(self.pages),
+            "forms": len(self.forms),
+            "requests": self.requests_sent,
+            "modules": [m for m in MODULE_NAMES if m in self.modules],
+            "findings": self.findings,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -388,8 +630,12 @@ class Scanner:
 SEVERITY_ORDER = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
 
 
+def sorted_findings(summary):
+    return sorted(summary["findings"], key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
+
+
 def render_html(summary):
-    findings = sorted(summary["findings"], key=lambda f: SEVERITY_ORDER.get(f["severity"], 9))
+    findings = sorted_findings(summary)
     counts = {}
     for f in findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
@@ -400,13 +646,13 @@ def render_html(summary):
         rows.append(
             '<div class="finding sev-%s">'
             '<div class="head"><strong>%d. %s</strong><span class="badge %s">%s</span></div>'
-            '<div class="url">%s</div>'
+            '<div class="url">%s &nbsp;·&nbsp; module: %s</div>'
             '<p>%s</p>'
             '<p class="fix"><b>Fix:</b> %s</p>'
             '</div>' % (
                 f["severity"].lower(), i, html.escape(f["title"]),
                 f["severity"].lower(), html.escape(f["severity"]),
-                html.escape(f["url"]),
+                html.escape(f["url"]), html.escape(f.get("module", "")),
                 html.escape(f["detail"]),
                 html.escape(f["fix"]),
             )
@@ -441,11 +687,13 @@ p{font-size:14px}
 <h1>Pigeon — Scan Report</h1>
 <div class="sub">Target: %s</div>
 <div class="box"><b>Pages:</b> %d &nbsp; <b>Forms:</b> %d &nbsp; <b>Requests:</b> %d<br>
+<b>Modules:</b> %s<br>
 <b>Findings:</b> %s</div>
 %s
 </div></body></html>""" % (
         html.escape(summary["target"]), summary["pages"], summary["forms"],
-        summary["requests"], html.escape(summary_bits), "\n".join(rows),
+        summary["requests"], html.escape(", ".join(summary.get("modules", []))),
+        html.escape(summary_bits), "\n".join(rows),
     )
     return page
 
@@ -453,8 +701,9 @@ p{font-size:14px}
 def render_text(summary):
     lines = ["Pigeon report", "Target: " + summary["target"],
              "Pages: %d  Forms: %d  Requests: %d" % (summary["pages"], summary["forms"], summary["requests"]),
+             "Modules: " + ", ".join(summary.get("modules", [])),
              "Findings: %d" % len(summary["findings"]), ""]
-    for i, f in enumerate(sorted(summary["findings"], key=lambda x: SEVERITY_ORDER.get(x["severity"], 9)), 1):
+    for i, f in enumerate(sorted_findings(summary), 1):
         lines.append("%d. [%s] %s" % (i, f["severity"], f["title"]))
         lines.append("   URL: " + f["url"])
         lines.append("   " + f["detail"])
@@ -478,11 +727,14 @@ def is_local(url):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Pigeon - a small, safe web vulnerability scanner. "
+        description="Pigeon - a safe web vulnerability scanner. "
                     "Use it only on websites you own or have written permission to test."
     )
-    parser.add_argument("-u", "--url", required=True, help="Target URL, e.g. http://127.0.0.1:8000/")
-    parser.add_argument("--active", action="store_true", help="Enable safe active checks on forms and parameters")
+    parser.add_argument("-u", "--url", help="Target URL, e.g. http://127.0.0.1:8000/")
+    parser.add_argument("-m", "--modules", default="all",
+                        help="Comma-separated module list, or 'all' (default)")
+    parser.add_argument("--list-modules", action="store_true", help="List modules and exit")
+    parser.add_argument("--passive-only", action="store_true", help="Skip active detection modules")
     parser.add_argument("-f", "--format", choices=["html", "json", "txt"], default="html", help="Report format")
     parser.add_argument("-o", "--output", default=None, help="Output file name")
     parser.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES, help="Maximum pages to crawl")
@@ -490,11 +742,35 @@ def main():
                         help="Confirm that you have permission to test this target")
     args = parser.parse_args()
 
+    if args.list_modules:
+        print("Passive modules:")
+        for name, kind, desc in MODULES:
+            if kind == "passive":
+                print("  %-12s %s" % (name, desc))
+        print("Active modules (safe detection):")
+        for name, kind, desc in MODULES:
+            if kind == "active":
+                print("  %-12s %s" % (name, desc))
+        return 0
+
+    if not args.url:
+        parser.error("the following arguments are required: -u/--url")
+
     url = args.url.strip()
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         print("Error: URL must start with http:// or https://")
         return 2
+
+    if args.modules.strip().lower() == "all":
+        modules = list(MODULE_NAMES)
+    else:
+        modules = [m.strip() for m in args.modules.split(",") if m.strip()]
+        bad = [m for m in modules if m not in MODULE_NAMES]
+        if bad:
+            print("Error: unknown module(s): " + ", ".join(bad))
+            print("Use --list-modules to see all modules.")
+            return 2
 
     if not is_local(url) and not args.authorized:
         print("STOP: This target is not your computer.")
@@ -502,7 +778,8 @@ def main():
         print("If you have permission, run again with --authorized")
         return 2
 
-    scanner = Scanner(url, use_active=args.active, max_pages=args.max_pages)
+    scanner = Scanner(url, use_active=not args.passive_only, modules=modules,
+                      max_pages=args.max_pages)
     summary = scanner.run()
 
     ext = {"html": ".html", "json": ".json", "txt": ".txt"}[args.format]
@@ -517,7 +794,7 @@ def main():
         fh.write(content)
     print("[+] Report written to: " + out)
     if args.format != "json":
-        for f in sorted(summary["findings"], key=lambda x: SEVERITY_ORDER.get(x["severity"], 9)):
+        for f in sorted_findings(summary):
             print("  [%s] %s - %s" % (f["severity"], f["title"], f["url"]))
     return 0
 
