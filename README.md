@@ -59,10 +59,25 @@ Report `pigeon-report.html` mein save hoti hai. Use browser mein kholo.
 | `-m, --modules` | Module list, ya `all` (default) |
 | `--list-modules` | Saare modules dikhao |
 | `--passive-only` | Active modules skip karo |
-| `-f, --format` | `html`, `json` ya `txt` |
+| `-v, --verbose` | Har request aur page dikhao |
+| `-f, --format` | `html`, `json`, `txt`, `csv`, `md` ya `xml` |
 | `-o, --output` | Report file ka naam |
 | `--max-pages` | Kitne page tak crawl kare (default 25) |
+| `-d, --depth` | Kitni deep crawl kare (0 = no limit) |
+| `--scope` | `url`, `folder` (default) ya `domain` |
+| `-s, --start` | Extra URL se scan shuru karo |
+| `-x, --exclude` | Is text wali URLs skip karo |
+| `--max-links-per-page` | Har page se kitne link follow kare (0 = all) |
+| `-t, --timeout` | Request timeout (seconds) |
+| `-H, --header` | Custom header, jaise `-H "X-Test: 1"` |
+| `-A, --user-agent` | Custom User-Agent |
+| `-C, --cookie` | Cookie string, jaise `-C "session=abc"` |
+| `--auth-user`, `--auth-password` | HTTP basic auth |
+| `--skip` | Is parameter par active checks skip karo |
+| `-r, --remove` | Is parameter ko URLs se hatao |
+| `--log` | Output log file mein bhi save karo |
 | `--authorized` | Permission confirm karo (localhost ke liye zaroori nahi) |
+| `--version` | Version dikhao |
 
 ## Learning guide
 

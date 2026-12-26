@@ -10,7 +10,10 @@ Localhost (your own computer) is always allowed.
 """
 
 import argparse
+import base64
+import csv
 import html
+import io
 import json
 import random
 import re
@@ -23,7 +26,7 @@ import urllib.request
 from collections import deque
 from html.parser import HTMLParser
 
-VERSION = "2.1"
+VERSION = "2.2"
 USER_AGENT = "Pigeon/" + VERSION + " (educational scanner)"
 DEFAULT_MAX_PAGES = 25
 REQUEST_DELAY = 0.2
@@ -146,7 +149,10 @@ def normalize_url(base, href):
 
 class Scanner:
     def __init__(self, base_url, use_active=True, modules=None,
-                 max_pages=DEFAULT_MAX_PAGES, delay=REQUEST_DELAY, verbose=0):
+                 max_pages=DEFAULT_MAX_PAGES, delay=REQUEST_DELAY, verbose=0,
+                 scope="folder", excludes=(), extra_starts=(), depth=0,
+                 timeout=10, headers=None, cookie=None, skip_params=(),
+                 remove_params=(), max_links_per_page=0):
         self.base_url = base_url
         parsed = urllib.parse.urlparse(base_url)
         self.base_host = parsed.netloc.lower()
@@ -159,6 +165,16 @@ class Scanner:
         self.forms = []
         self.requests_sent = 0
         self.verbose = verbose
+        self.scope = scope
+        self.excludes = list(excludes or [])
+        self.extra_starts = list(extra_starts or [])
+        self.depth = depth or 0
+        self.timeout = timeout or 10
+        self.headers = dict(headers or {})
+        self.cookie = cookie
+        self.skip_params = set(skip_params or [])
+        self.remove_params = set(remove_params or [])
+        self.max_links_per_page = max_links_per_page or 0
         self.modules = set(modules or MODULE_NAMES)
         if not use_active:
             for name, kind, _ in MODULES:
@@ -188,14 +204,50 @@ class Scanner:
             print("    -> %s %s" % (method, url))
         if self.delay:
             time.sleep(self.delay)
-        return http_request(url, method=method, data=data, headers=headers)
+        merged = dict(self.headers)
+        if self.cookie:
+            merged["Cookie"] = self.cookie
+        if headers:
+            merged.update(headers)
+        return http_request(url, method=method, data=data, headers=merged, timeout=self.timeout)
 
     # ------------------------------------------------------------------ crawl
+    def in_scope(self, url, depth):
+        if self.depth and depth > self.depth:
+            return False
+        for ex in self.excludes:
+            if ex in url:
+                return False
+        if self.scope == "url":
+            return False
+        p = urllib.parse.urlparse(url)
+        host = p.netloc.lower()
+        if self.scope == "domain":
+            root = ".".join(self.base_host.split(":")[0].split(".")[-2:])
+            return host == self.base_host or host.endswith("." + root)
+        if host != self.base_host:
+            return False
+        if not p.path.startswith(self.base_prefix) and p.path not in ("", "/"):
+            return False
+        return True
+
+    def clean_link(self, url):
+        if not self.remove_params:
+            return url
+        p = urllib.parse.urlparse(url)
+        if not p.query:
+            return url
+        q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+             if k not in self.remove_params]
+        return urllib.parse.urlunparse(p._replace(query=urllib.parse.urlencode(q)))
+
     def crawl(self):
-        queue = deque([self.base_url])
+        queue = deque()
+        for start in [self.base_url] + self.extra_starts:
+            queue.append((start, 0))
         visited = set()
         while queue and len(self.pages) < self.max_pages:
-            url = queue.popleft()
+            url, depth = queue.popleft()
             if url in visited:
                 continue
             visited.add(url)
@@ -214,17 +266,19 @@ class Scanner:
                 form["page"] = url
                 form["action_url"] = normalize_url(final_url, action) or final_url
                 self.forms.append(form)
+            if self.scope == "url":
+                continue
+            if self.max_links_per_page:
+                links = links[:self.max_links_per_page]
             for href in links:
                 nxt = normalize_url(final_url, href)
                 if not nxt:
                     continue
-                p = urllib.parse.urlparse(nxt)
-                if p.netloc.lower() != self.base_host:
-                    continue
-                if not p.path.startswith(self.base_prefix) and p.path not in ("", "/"):
+                nxt = self.clean_link(nxt)
+                if not self.in_scope(nxt, depth + 1):
                     continue
                 if nxt not in visited and len(queue) + len(visited) < self.max_pages * 3:
-                    queue.append(nxt)
+                    queue.append((nxt, depth + 1))
 
     # ----------------------------------------------------------- headers module
     def check_headers(self):
@@ -512,7 +566,7 @@ class Scanner:
 
     def _test_params(self, url, method, params):
         for idx, (name, value) in enumerate(params):
-            if not name:
+            if not name or name in self.skip_params:
                 continue
             if self.on("reflection"):
                 token = self._marker()
@@ -722,6 +776,79 @@ def render_json(summary):
     return json.dumps(summary, indent=2, ensure_ascii=False)
 
 
+def render_csv(summary):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["severity", "module", "title", "url", "detail", "fix"])
+    for f in sorted_findings(summary):
+        w.writerow([f["severity"], f.get("module", ""), f["title"], f["url"],
+                    f["detail"], f["fix"]])
+    return buf.getvalue()
+
+
+def render_md(summary):
+    findings = sorted_findings(summary)
+    lines = [
+        "# Pigeon report", "",
+        "- **Target:** " + summary["target"],
+        "- **Pages:** %d  **Forms:** %d  **Requests:** %d" % (
+            summary["pages"], summary["forms"], summary["requests"]),
+        "- **Modules:** " + ", ".join(summary.get("modules", [])),
+        "- **Findings:** %d" % len(findings), "",
+    ]
+    if not findings:
+        lines.append("No findings.")
+        return "\n".join(lines) + "\n"
+    lines += ["| # | Severity | Title | URL |", "|---|---|---|---|"]
+    for i, f in enumerate(findings, 1):
+        lines.append("| %d | %s | %s | %s |" % (
+            i, f["severity"], f["title"].replace("|", "\\|"),
+            f["url"].replace("|", "\\|")))
+    lines.append("")
+    for i, f in enumerate(findings, 1):
+        lines += ["## %d. %s (%s)" % (i, f["title"], f["severity"]),
+                  "- URL: " + f["url"],
+                  "- Module: " + f.get("module", ""),
+                  "- Detail: " + f["detail"],
+                  "- Fix: " + f["fix"], ""]
+    return "\n".join(lines) + "\n"
+
+
+def render_xml(summary):
+    def esc(v):
+        return html.escape(str(v), quote=True)
+    parts = ['<?xml version="1.0" encoding="UTF-8"?>', "<report>",
+             "  <target>%s</target>" % esc(summary["target"]),
+             "  <pages>%d</pages>" % summary["pages"],
+             "  <forms>%d</forms>" % summary["forms"],
+             "  <requests>%d</requests>" % summary["requests"],
+             "  <findings>"]
+    for f in sorted_findings(summary):
+        parts += ["    <finding severity=\"%s\" module=\"%s\">" % (
+                      esc(f["severity"]), esc(f.get("module", ""))),
+                  "      <title>%s</title>" % esc(f["title"]),
+                  "      <url>%s</url>" % esc(f["url"]),
+                  "      <detail>%s</detail>" % esc(f["detail"]),
+                  "      <fix>%s</fix>" % esc(f["fix"]),
+                  "    </finding>"]
+    parts += ["  </findings>", "</report>"]
+    return "\n".join(parts) + "\n"
+
+
+class Tee:
+    def __init__(self, path):
+        self.term = sys.stdout
+        self.file = open(path, "w", encoding="utf-8")
+
+    def write(self, data):
+        self.term.write(data)
+        self.file.write(data)
+
+    def flush(self):
+        self.term.flush()
+        self.file.flush()
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -744,9 +871,32 @@ def main():
                         help="Comma-separated module list, or 'all' (default)")
     parser.add_argument("--list-modules", action="store_true", help="List modules and exit")
     parser.add_argument("--passive-only", action="store_true", help="Skip active detection modules")
-    parser.add_argument("-f", "--format", choices=["html", "json", "txt"], default="html", help="Report format")
+    parser.add_argument("-f", "--format", choices=["html", "json", "txt", "csv", "md", "xml"],
+                        default="html", help="Report format")
     parser.add_argument("-o", "--output", default=None, help="Output file name")
     parser.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES, help="Maximum pages to crawl")
+    parser.add_argument("-d", "--depth", type=int, default=0, help="How deep to crawl (0 = no limit)")
+    parser.add_argument("--scope", choices=["url", "folder", "domain"], default="folder",
+                        help="Scan scope: url (only this URL), folder (default), domain (all subdomains)")
+    parser.add_argument("-s", "--start", action="append", default=[],
+                        help="Extra URL to start the scan from")
+    parser.add_argument("-x", "--exclude", action="append", default=[],
+                        help="Exclude URLs that contain this text")
+    parser.add_argument("--max-links-per-page", type=int, default=0,
+                        help="Follow at most this many links per page (0 = all)")
+    parser.add_argument("-t", "--timeout", type=float, default=10, help="Request timeout in seconds")
+    parser.add_argument("-H", "--header", action="append", default=[],
+                        help='Custom header for every request, e.g. -H "X-Test: 1"')
+    parser.add_argument("-A", "--user-agent", default=None, help="Custom User-Agent")
+    parser.add_argument("-C", "--cookie", default=None,
+                        help='Cookie string for every request, e.g. "session=abc; theme=dark"')
+    parser.add_argument("--auth-user", default=None, help="HTTP basic auth username")
+    parser.add_argument("--auth-password", default=None, help="HTTP basic auth password")
+    parser.add_argument("--skip", action="append", default=[],
+                        help="Parameter name to skip in active checks")
+    parser.add_argument("-r", "--remove", action="append", default=[],
+                        help="Remove this parameter from crawled URLs")
+    parser.add_argument("--log", default=None, help="Also save the scan output to a log file")
     parser.add_argument("--authorized", action="store_true",
                         help="Confirm that you have permission to test this target")
     args = parser.parse_args()
@@ -787,16 +937,42 @@ def main():
         print("If you have permission, run again with --authorized")
         return 2
 
+    custom_headers = {}
+    for h in args.header:
+        if ":" in h:
+            k, v = h.split(":", 1)
+            custom_headers[k.strip()] = v.strip()
+    if args.user_agent:
+        custom_headers["User-Agent"] = args.user_agent
+    if args.auth_user is not None:
+        pair = args.auth_user + ":" + (args.auth_password or "")
+        token = base64.b64encode(pair.encode("utf-8")).decode("ascii")
+        custom_headers["Authorization"] = "Basic " + token
+
+    if args.log:
+        sys.stdout = Tee(args.log)
+
     scanner = Scanner(url, use_active=not args.passive_only, modules=modules,
-                      max_pages=args.max_pages, verbose=args.verbose)
+                      max_pages=args.max_pages, verbose=args.verbose,
+                      scope=args.scope, excludes=args.exclude, extra_starts=args.start,
+                      depth=args.depth, timeout=args.timeout, headers=custom_headers,
+                      cookie=args.cookie, skip_params=args.skip,
+                      remove_params=args.remove, max_links_per_page=args.max_links_per_page)
     summary = scanner.run()
 
-    ext = {"html": ".html", "json": ".json", "txt": ".txt"}[args.format]
+    ext = {"html": ".html", "json": ".json", "txt": ".txt",
+           "csv": ".csv", "md": ".md", "xml": ".xml"}[args.format]
     out = args.output or ("pigeon-report" + ext)
     if args.format == "html":
         content = render_html(summary)
     elif args.format == "json":
         content = render_json(summary)
+    elif args.format == "csv":
+        content = render_csv(summary)
+    elif args.format == "md":
+        content = render_md(summary)
+    elif args.format == "xml":
+        content = render_xml(summary)
     else:
         content = render_text(summary)
     with open(out, "w", encoding="utf-8") as fh:
