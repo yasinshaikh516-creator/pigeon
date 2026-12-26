@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pigeon 3.0 — Commands Cheat Sheet</title>
+<style>
+@page { size: A4; margin: 14mm 14mm; }
+* { box-sizing: border-box; }
+body { font-family: Helvetica, Arial, sans-serif; color: #1b2430; font-size: 9.6pt; line-height: 1.42; margin: 0; }
+h1 { font-size: 22pt; color: #1f4d2e; margin: 0 0 2pt; }
+.sub { color: #4a5563; font-size: 9.5pt; margin-bottom: 8pt; }
+h2 { font-size: 11.5pt; color: #1f4d2e; border-bottom: 1pt solid #9fbfa8; padding-bottom: 2pt; margin: 12pt 0 5pt; }
+p { margin: 2pt 0 5pt; }
+pre { font-family: Courier, monospace; font-size: 8.5pt; background: #f2f6f3; border: 0.6pt solid #c9d4cc; border-left: 3pt solid #5e774e; border-radius: 4pt; padding: 6pt 8pt; margin: 3pt 0 7pt; white-space: pre-wrap; word-wrap: break-word; }
+.note { background: #fff9e8; border: 0.6pt solid #e2c56a; border-radius: 4pt; padding: 7pt 9pt; margin: 6pt 0 10pt; font-size: 8.8pt; }
+.warn { background: #fbf1f1; border: 0.6pt solid #e0b1b1; border-radius: 4pt; padding: 7pt 9pt; margin: 6pt 0 10pt; font-size: 8.8pt; }
+code { font-family: Courier, monospace; font-size: 8.8pt; background: #eef2f4; padding: 0 2pt; }
+.pagebreak { page-break-before: always; }
+.footer { margin-top: 14pt; border-top: 0.6pt solid #c9d4cc; padding-top: 5pt; font-size: 8pt; color: #5c6672; }
+ul { margin: 2pt 0 6pt 15pt; padding: 0; }
+li { margin-bottom: 2pt; }
+</style>
+</head>
+<body>
+
+<h1>Pigeon 3.0 — Commands Cheat Sheet</h1>
+<div class="sub">Kali Linux terminal mein paste karo. Pigeon version 3.0 (single file, stdlib only).</div>
+<div class="note">
+Yaad rakho: <code>target.com</code> ki jagah asli URL daalo. <code>--authorized</code> sirf tab lagao jab site test karne ki likhit permission ho (bug bounty scope). Localhost par <code>--authorized</code> ki zaroorat nahi. Sirf apni ya permission wali site par scan karo.
+</div>
+
+<h2>1. Basic scan</h2>
+<pre>cd ~/pigeon
+python3 pigeon.py -u http://127.0.0.1:8000/
+python3 pigeon.py -u https://target.com/ --authorized
+python3 pigeon.py --version
+python3 pigeon.py --list-modules</pre>
+
+<h2>2. Report formats (6)</h2>
+<pre>python3 pigeon.py -u https://target.com/ --authorized -o report.html
+python3 pigeon.py -u https://target.com/ --authorized -f json -o report.json
+python3 pigeon.py -u https://target.com/ --authorized -f txt -o report.txt
+python3 pigeon.py -u https://target.com/ --authorized -f csv -o report.csv
+python3 pigeon.py -u https://target.com/ --authorized -f md -o report.md
+python3 pigeon.py -u https://target.com/ --authorized -f xml -o report.xml
+xdg-open report.html</pre>
+
+<h2>3. Speed aur safety control</h2>
+<pre># Sirf passive checks (sabse safe, kam requests)
+python3 pigeon.py -u https://target.com/ --authorized --passive-only
+
+# Time aur page limits
+python3 pigeon.py -u https://target.com/ --authorized -t 10 --max-pages 15 --max-time 120 -o r.html
+
+# Active checks ka alag time limit
+python3 pigeon.py -u https://target.com/ --authorized --max-attack-time 60 -o r.html
+
+# Verbose (sensitive query values redact hoti hain) + log
+python3 pigeon.py -u https://target.com/ --authorized -v --log scan.log -o report.html
+
+# Kuch URL skip karo
+python3 pigeon.py -u https://target.com/ --authorized -x logout -x delete -o r.html</pre>
+
+<h2>4. Modules</h2>
+<pre># Sirf chune hue modules
+python3 pigeon.py -u https://target.com/ --authorized -m headers,backup,cors -o r.html
+
+# Level 1 = passive only
+python3 pigeon.py -u https://target.com/ --authorized --level 1 -o r.html
+
+# Sirf ek parameter par active checks
+python3 pigeon.py -u https://target.com/ --authorized -p id --skip submit</pre>
+<p><b>Passive (9):</b> headers, cookies, info, cleartext, comments, csrf, robots, tls, tech.<br>
+<b>Active safe (8):</b> methods, backup, listing, cors, reflection, sqlerror, redirect, api.</p>
+
+<h2>5. Crawl aur scope control</h2>
+<pre># Scope: url, page, folder (default), subdomain, domain
+python3 pigeon.py -u https://target.com/ --authorized --scope domain -d 2
+
+# Extra start URL (scope mein hona chahiye)
+python3 pigeon.py -u https://target.com/ --authorized -s https://target.com/login
+
+# Sitemap.xml se in-scope URLs (opt-in, max 100)
+python3 pigeon.py -u https://target.com/ --authorized --sitemap
+
+# Swagger/OpenAPI paths bhi crawl karo
+python3 pigeon.py -u https://target.com/ --authorized --swagger
+
+# Custom header / user-agent
+python3 pigeon.py -u https://target.com/ --authorized -H "X-Test: 1" -A "MyAgent" -o r.html</pre>
+
+<h2 class="pagebreak">6. Login wale area ke liye</h2>
+<pre># Cookie ke saath
+python3 pigeon.py -u https://target.com/ --authorized -C "session=YOUR_COOKIE" -o r.html
+
+# Cookie file (JSON object ya list)
+python3 pigeon.py -u https://target.com/ --authorized --cookie-file cookies.json -o r.html
+
+# HTTP Basic auth
+python3 pigeon.py -u https://target.com/ --authorized --auth-user admin --auth-password pass -o r.html
+
+# HTTP Digest auth
+python3 pigeon.py -u https://target.com/ --authorized --auth-type digest --auth-user user --auth-password pass -o r.html</pre>
+<div class="warn">Pigeon login form khud nahi bharta. NTLM, browser cookie import aur login-form auto-fill MISSING hain.</div>
+
+<h2>7. Session save aur resume</h2>
+<pre># Session save karo
+python3 pigeon.py -u https://target.com/ --authorized --session scan.json -o r.html
+
+# Baad mein resume karo (wahi target aur scope)
+python3 pigeon.py -u https://target.com/ --authorized --resume scan.json -o r.html
+
+# Scan ke baad session file delete karo
+python3 pigeon.py -u https://target.com/ --authorized --session scan.json --clean-session</pre>
+<p>Session file mein credentials aur cookies save nahi hote. File ko private rakho kyunki usmein crawled data hota hai.</p>
+
+<h2>8. Proxy, TLS aur private network</h2>
+<pre># HTTP/HTTPS proxy (SOCKS nahi chalta)
+python3 pigeon.py -u https://target.com/ --authorized --proxy http://127.0.0.1:8080 -o r.html
+
+# Local test server ka self-signed certificate
+python3 pigeon.py -u https://127.0.0.1:8443/ --insecure -o r.html
+
+# Private network (sirf apna network, --authorized bhi chahiye)
+python3 pigeon.py -u http://10.0.0.5/ --authorized --allow-private -o r.html
+
+# Concurrency (check workers; crawl sequential rehta hai)
+python3 pigeon.py -u https://target.com/ --authorized --concurrency 4 -o r.html</pre>
+<div class="note">
+Private IP default block hai. <code>--allow-private</code> sirf base host ke liye hai. Link-local, reserved aur multicast addresses hamesha block rehte hain. Proxy ke saath TLS check skip hota hai aur reason report mein aata hai.
+</div>
+
+<h2>9. Kaam ki baatein</h2>
+<ul>
+  <li>Non-localhost target bina <code>--authorized</code> ke block hota hai (exit code 2).</li>
+  <li>Findings mein severity, Confirmed/Suspected, confidence, evidence aur fix hota hai.</li>
+  <li>SQLi, XSS aur CSRF findings heuristics hain (Suspected) — haath se verify karo.</li>
+  <li>Reports aur logs mein sensitive query values aur secret-like keys <code>***</code> ho jaati hain.</li>
+  <li>Tests chalao: <code>python3 -m unittest discover -s tests -v</code> (95 tests).</li>
+  <li>Help: <code>python3 pigeon.py --help</code></li>
+</ul>
+
+<div class="footer">Pigeon 3.0 — Commands Cheat Sheet. Sirf apni website, apne lab ya likhit permission wali site par use karo.</div>
+
+</body>
+</html>
