@@ -23,7 +23,8 @@ import urllib.request
 from collections import deque
 from html.parser import HTMLParser
 
-USER_AGENT = "Pigeon/2.0 (educational scanner)"
+VERSION = "2.1"
+USER_AGENT = "Pigeon/" + VERSION + " (educational scanner)"
 DEFAULT_MAX_PAGES = 25
 REQUEST_DELAY = 0.2
 MAX_BODY = 800_000
@@ -145,7 +146,7 @@ def normalize_url(base, href):
 
 class Scanner:
     def __init__(self, base_url, use_active=True, modules=None,
-                 max_pages=DEFAULT_MAX_PAGES, delay=REQUEST_DELAY):
+                 max_pages=DEFAULT_MAX_PAGES, delay=REQUEST_DELAY, verbose=0):
         self.base_url = base_url
         parsed = urllib.parse.urlparse(base_url)
         self.base_host = parsed.netloc.lower()
@@ -157,6 +158,7 @@ class Scanner:
         self.pages = []
         self.forms = []
         self.requests_sent = 0
+        self.verbose = verbose
         self.modules = set(modules or MODULE_NAMES)
         if not use_active:
             for name, kind, _ in MODULES:
@@ -182,6 +184,8 @@ class Scanner:
 
     def request(self, url, method="GET", data=None, headers=None):
         self.requests_sent += 1
+        if self.verbose:
+            print("    -> %s %s" % (method, url))
         if self.delay:
             time.sleep(self.delay)
         return http_request(url, method=method, data=data, headers=headers)
@@ -198,6 +202,8 @@ class Scanner:
             status, headers, cookies, body, final_url = self.request(url)
             if status is None:
                 continue
+            if self.verbose:
+                print("  [page] %s  status=%s  size=%d" % (url, status, len(body)))
             self.pages.append({
                 "url": url, "status": status, "headers": headers,
                 "cookies": cookies, "body": body, "final_url": final_url,
@@ -731,6 +737,9 @@ def main():
                     "Use it only on websites you own or have written permission to test."
     )
     parser.add_argument("-u", "--url", help="Target URL, e.g. http://127.0.0.1:8000/")
+    parser.add_argument("-v", "--verbose", action="count", default=0,
+                        help="Show more detail (each request and page). Use -vv for even more.")
+    parser.add_argument("--version", action="version", version="Pigeon " + VERSION)
     parser.add_argument("-m", "--modules", default="all",
                         help="Comma-separated module list, or 'all' (default)")
     parser.add_argument("--list-modules", action="store_true", help="List modules and exit")
@@ -779,7 +788,7 @@ def main():
         return 2
 
     scanner = Scanner(url, use_active=not args.passive_only, modules=modules,
-                      max_pages=args.max_pages)
+                      max_pages=args.max_pages, verbose=args.verbose)
     summary = scanner.run()
 
     ext = {"html": ".html", "json": ".json", "txt": ".txt"}[args.format]
