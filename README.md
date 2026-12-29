@@ -1,341 +1,377 @@
-# Pigeon
+# Pigeon 3.0
 
-Ek safe web vulnerability scanner. Python mein bana hai. Ye websites crawl
-karta hai aur passive + safe active detection checks chalata hai. Ye koi
-exploit nahi karta, site ka data nahi badalta, aur chhupne ke liye proxy/Tor
-ka use nahi karta.
+Pigeon is a safe web vulnerability scanner written in Python. It crawls a website and runs passive checks plus safe active detection checks. It does not exploit targets, does not change website data, and does not hide traffic with a proxy or Tor.
 
-**Sirf permission ke saath use karo.** Sirf apni website, apna lab, ya jiski
-aapko likhit ijazat hai — usi par scan chalao. Localhost hamesha allowed hai.
-Dusri site ke liye `--authorized` dena padta hai.
+> **Responsible use:** Use Pigeon only on your own website, your own lab, or a site for which you have written permission. Localhost is always allowed. Any other target requires the `--authorized` flag. Pigeon does not exploit targets, change data, or hide traffic.
 
-## Install
+## Table of Contents
 
-Python 3 chahiye (Kali mein pehle se hota hai). Koi extra package nahi chahiye.
+- [Kali Linux Installation and Usage](#kali-linux-installation-and-usage)
+- [Localhost Testing Guide](#localhost-testing-guide)
+- [Report Generation and Locations](#report-generation-and-locations)
+- [Command-Line Options](#command-line-options)
+- [Modules](#modules)
+- [Scan Levels](#scan-levels)
+- [Scope Rules](#scope-rules)
+- [Authorization and Network Safety](#authorization-and-network-safety)
+- [Troubleshooting](#troubleshooting)
+- [Running the Tests](#running-the-tests)
+- [Detailed Behaviour and Limitations](#detailed-behaviour-and-limitations)
+- [Wapiti 3.2.10 vs Pigeon](#wapiti-3210-vs-pigeon)
+- [Requirements and Supported Platforms](#requirements-and-supported-platforms)
+- [Learning Guide](#learning-guide)
+- [License](#license)
+
+## Kali Linux Installation and Usage
+
+Pigeon is a single-file Python script. It uses only Python standard-library modules and does not require any additional `pip` packages. Kali Linux already includes Python 3 and Git.
+
+### Install on Kali Linux
+
+Open a terminal and run:
 
 ```bash
+sudo apt update
+sudo apt install -y git python3
+
 git clone https://github.com/yasinshaikh516-creator/pigeon.git
-cd ~/pigeon
+cd pigeon
+
+python3 --version
 python3 pigeon.py --version
 ```
 
-Purana clone hai to update karo:
+Expected output:
+
+- `python3 --version` prints Python 3.x (Python 3.8 or newer is required; tested on Python 3.12).
+- `python3 pigeon.py --version` prints `Pigeon 3.0`.
+
+No `pip install` step is needed. If you already cloned the repository, update it with:
 
 ```bash
 cd ~/pigeon && git pull
 ```
 
-## Kaise chalayein
+### Check the CLI
 
 ```bash
-# Apni local website par (saare modules)
+python3 pigeon.py --help
+python3 pigeon.py --list-modules
+```
+
+`--help` prints all options. `--list-modules` prints the 17 modules (9 passive and 8 active).
+
+### Basic usage on localhost
+
+```bash
+# Run all modules against a local test server
 python3 pigeon.py -u http://127.0.0.1:8000/
 
-# Sirf passive checks (koi active request nahi)
+# Run only passive checks (no active requests)
 python3 pigeon.py -u http://127.0.0.1:8000/ --passive-only
 
-# Sirf kuch modules
-python3 pigeon.py -u http://127.0.0.1:8000/ -m headers,backup,cors,redirect
+# Write an HTML report
+python3 pigeon.py -u http://127.0.0.1:8000/ -o report.html
 
-# Module list dekho
-python3 pigeon.py --list-modules
-
-# Dusri website par, jab aapko permission ho
-python3 pigeon.py -u https://example.com/ --authorized -o report.html
-
-# JSON report
+# Write a JSON report
 python3 pigeon.py -u http://127.0.0.1:8000/ -f json -o report.json
 
-# Basic auth wali site
-python3 pigeon.py -u https://example.com/ --authorized --auth-user admin --auth-password pass
-
-# Cookie file (JSON) ke saath
-python3 pigeon.py -u https://example.com/ --authorized --cookie-file cookies.json
-
-# Session save karo aur baad mein resume karo
-python3 pigeon.py -u https://example.com/ --authorized --session scan.json
-python3 pigeon.py -u https://example.com/ --authorized --resume scan.json
-
-# Swagger/OpenAPI paths bhi crawl karo
-python3 pigeon.py -u https://example.com/ --authorized --swagger
-
-# sitemap.xml se in-scope URLs bhi queue mein lo
-python3 pigeon.py -u https://example.com/ --authorized --sitemap
-
-# Private network target (sirf apna network; --authorized bhi chahiye)
-python3 pigeon.py -u http://10.0.0.5/ --authorized --allow-private
-
-# Tests chalao
+# Run the test suite
 python3 -m unittest discover -s tests -v
 ```
 
-Report `pigeon-report.html` mein save hoti hai. Use browser mein kholo
-(`xdg-open pigeon-report.html`).
+### Usage on any other target
 
-## Modules (17)
+A non-localhost target requires `--authorized`:
 
-Passive modules (koi extra request nahi, sirf crawl ki hui pages padhte hain):
+```bash
+python3 pigeon.py -u https://example.com/ --authorized -o report.html
+```
 
-- `headers` — security headers missing hain ya nahi (CSP, X-Frame-Options, HSTS, etc.)
-- `cookies` — cookie mein Secure, HttpOnly, SameSite flag (cookie value report mein redact hoti hai)
-- `info` — Server aur X-Powered-By header se version leak
-- `cleartext` — plain HTTP page aur HTTP par password field
-- `comments` — HTML comments mein sensitive keywords
-- `csrf` — POST form mein CSRF token jaisa field hai ya nahi (Suspected, Low confidence; sirf heuristic)
-- `robots` — robots.txt se chhupe path
-- `tls` — HTTPS target ka TLS version aur certificate expiry/verification (limited, neeche dekho)
-- `tech` — technology aur CMS fingerprint (WordPress, Drupal, Joomla, Django, Laravel, etc.)
+Run this only if you own the target or have written permission to test it.
 
-Active modules (safe detection — sirf signs dhoondhte hain):
+## Localhost Testing Guide
 
-- `methods` — allowed HTTP methods aur TRACE
-- `backup` — `.env`, `.git`, backup files, config backup
+You can practise safely with a local test server. Open two terminals.
+
+**Terminal 1** — start a local web server:
+
+```bash
+mkdir -p ~/pigeon-lab
+cd ~/pigeon-lab
+echo "PIGEON local security test" > index.html
+python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+Keep this terminal open. **The server must remain running while the scan executes.** If you close it or press `Ctrl+C`, Pigeon gets connection errors.
+
+**Terminal 2** — run the scan and open the report:
+
+```bash
+cd ~/pigeon
+python3 pigeon.py -u http://127.0.0.1:8000/ -o pigeon-report.html
+xdg-open pigeon-report.html
+```
+
+`xdg-open` opens the HTML report in your default browser on Kali Linux. If no browser opens, open the file path printed by Pigeon manually.
+
+Stop the test server when you are done with `Ctrl+C` in Terminal 1.
+
+## Report Generation and Locations
+
+Pigeon writes a report at the end of every scan and prints the path:
+
+```text
+[+] Report written to: pigeon-report.html
+```
+
+- **Format:** set with `-f` / `--format`: `html` (default), `json`, `txt`, `csv`, `md`, or `xml`.
+- **Location:** the report is saved in the current working directory, or at the path given with `-o` / `--output`.
+- **Default file name:** if `-o` is not given, the file is named `pigeon-report` plus the format extension, for example `pigeon-report.html` or `pigeon-report.json`.
+- **Open an HTML report on Kali:** `xdg-open report.html`.
+
+Examples:
+
+```bash
+python3 pigeon.py -u http://127.0.0.1:8000/
+python3 pigeon.py -u http://127.0.0.1:8000/ -o reports/scan.html
+python3 pigeon.py -u http://127.0.0.1:8000/ -f json -o report.json
+python3 pigeon.py -u http://127.0.0.1:8000/ -f md -o report.md
+```
+
+If Pigeon cannot write the report file, it prints an error and exits with code 2.
+
+Each finding contains: severity, status (`Confirmed` or `Suspected`), confidence (High/Medium/Low), module, URL, parameter (if any), evidence, detail, and fix advice. Reports also include the scan configuration, target, scope, timestamps, blocked requests, errors, and `tls_status`.
+
+## Command-Line Options
+
+| Option | Description |
+|---|---|
+| `-u, --url` | Target URL (http/https only; `user:pass@` is not allowed) |
+| `-m, --modules` | Module list, or `all` (default) |
+| `--list-modules` | List all modules and exit |
+| `--level` | `1` passive only, `2` passive + safe active (default), `3` same as 2 |
+| `--passive-only` | Skip active modules |
+| `-v, --verbose` | Show each request and page (sensitive query values are redacted); use `-vv` for more |
+| `-f, --format` | Report format: `html` (default), `json`, `txt`, `csv`, `md`, `xml` |
+| `-o, --output` | Report file name or path |
+| `--scope` | `url`, `page`, `folder` (default), `subdomain`, or `domain` |
+| `--max-pages` | Maximum number of pages to crawl (default 25, minimum 1) |
+| `-d, --depth` | Crawl depth (0 = no limit) |
+| `-s, --start` | Extra URL to start the scan from (must be in scope) |
+| `-x, --exclude` | Exclude URLs that contain this text |
+| `--max-links-per-page` | Maximum links to follow per page (0 = all) |
+| `--max-params` | Maximum parameters to test per URL or form (default 100, minimum 1) |
+| `--max-files-per-dir` | Maximum backup file names to check per folder (default 10, minimum 1) |
+| `--max-time` | Time limit for the whole scan in seconds (0 = no limit) |
+| `--max-attack-time` | Time limit for active checks only in seconds (0 = no limit) |
+| `--delay` | Pause between requests in seconds (default 0.2; 0 or more) |
+| `-t, --timeout` | Request timeout in seconds (greater than 0, maximum 3600) |
+| `-H, --header` | Custom header, for example `-H "X-Test: 1"` (no newline/control characters) |
+| `-A, --user-agent` | Custom User-Agent (no newline/control characters) |
+| `-C, --cookie` | Cookie string, for example `-C "session=abc"` (no newline/control characters) |
+| `--cookie-file` | JSON cookie file (object or list; name=value text/number, no newlines) |
+| `--auth-type` | `basic` (default) or `digest` |
+| `--auth-user`, `--auth-password` | HTTP auth username and password |
+| `--insecure`, `--no-ssl-verify` | Do not verify TLS certificates (for local test servers) |
+| `--proxy` | HTTP/HTTPS proxy, for example `--proxy http://127.0.0.1:8080` (no userinfo allowed) |
+| `--concurrency` | Number of check workers (1–32, default 1). Crawling always stays sequential |
+| `-p, --param` | Active-test only these parameter names |
+| `--skip` | Skip active checks on this parameter |
+| `-r, --remove` | Remove this parameter from crawled URLs |
+| `--swagger` | Read Swagger/OpenAPI docs and crawl their API paths too |
+| `--sitemap` | Read a scoped `sitemap.xml` and add in-scope URLs to the queue (max 100) |
+| `--allow-private` | Explicit opt-in for a private (RFC1918/ULA) base host (your own network only) |
+| `--session` | Save scan state to a file |
+| `--resume` | Resume a saved scan |
+| `--clean-session` | Delete the session file when the scan ends |
+| `--log` | Also save output to a log file |
+| `--authorized` | Confirm permission (not required for localhost) |
+| `--version` | Show the version |
+
+Invalid values (negative or zero timeout, wrong concurrency, wrong limits, malformed URL or port, URL userinfo, header injection, invalid cookie JSON, malformed proxy) produce a clear error and exit code 2.
+
+## Modules
+
+Pigeon has 17 modules.
+
+**Passive modules** (no extra requests; they only read crawled pages):
+
+- `headers` — missing security headers (CSP, X-Frame-Options, HSTS, etc.)
+- `cookies` — cookie flags: Secure, HttpOnly, SameSite (cookie values are redacted in the report)
+- `info` — version leaks from the Server and X-Powered-By headers
+- `cleartext` — plain HTTP pages and password fields over HTTP
+- `comments` — sensitive keywords in HTML comments
+- `csrf` — POST form missing a CSRF-like token field (Suspected, Low confidence; heuristic only)
+- `robots` — paths exposed by `robots.txt`
+- `tls` — TLS version and certificate expiry/verification for HTTPS targets (limited; see below)
+- `tech` — technology and CMS fingerprint (WordPress, Drupal, Joomla, Django, Laravel, etc.)
+
+**Active modules** (safe detection — they only look for signs):
+
+- `methods` — allowed HTTP methods and TRACE
+- `backup` — `.env`, `.git`, backup files, config backups
 - `listing` — directory listing
 - `cors` — CORS misconfiguration
-- `reflection` — reflected input (XSS ka possible sign, Suspected, heuristic)
-- `sqlerror` — SQL error se possible SQL injection (Suspected, heuristic; baseline se compare hota hai)
-- `redirect` — open redirect (fake `.invalid` marker ke saath, redirect follow nahi karta)
-- `api` — khuli Swagger/OpenAPI documentation
+- `reflection` — reflected input (possible XSS sign, Suspected, heuristic)
+- `sqlerror` — possible SQL injection from SQL error text (Suspected, heuristic; compared against a baseline)
+- `redirect` — open redirect (with a fake `.invalid` marker; does not follow the redirect)
+- `api` — exposed Swagger/OpenAPI documentation
 
-Har finding mein ye hota hai: severity, status (`Confirmed` ya `Suspected`),
-confidence (High/Medium/Low), module, URL, parameter (agar ho), evidence,
-detail aur fix.
+## Scan Levels
 
-## Options
+- `--level 1`: passive modules only; no active requests.
+- `--level 2` (default): passive plus safe active detection modules.
+- `--level 3`: same as level 2. Pigeon has no attack modules.
 
-| Option | Kaam |
-|---|---|
-| `-u, --url` | Target URL (sirf http/https; user:pass@ allowed nahi) |
-| `-m, --modules` | Module list, ya `all` (default) |
-| `--list-modules` | Saare modules dikhao |
-| `--level` | `1` passive only, `2` passive + safe active (default), `3` same as 2 |
-| `--passive-only` | Active modules skip karo |
-| `-v, --verbose` | Har request aur page dikhao (sensitive query values redact) |
-| `-f, --format` | `html`, `json`, `txt`, `csv`, `md` ya `xml` |
-| `-o, --output` | Report file ka naam |
-| `--scope` | `url`, `page`, `folder` (default), `subdomain` ya `domain` |
-| `--max-pages` | Kitne page tak crawl kare (default 25, minimum 1) |
-| `-d, --depth` | Kitni deep crawl kare (0 = no limit) |
-| `-s, --start` | Extra URL se scan shuru karo (scope mein hona chahiye) |
-| `-x, --exclude` | Is text wali URLs skip karo |
-| `--max-links-per-page` | Har page se kitne link follow kare (0 = all) |
-| `--max-params` | Har URL/form par kitne parameter test kare (default 100, minimum 1) |
-| `--max-files-per-dir` | Har folder mein kitne backup naam check kare (default 10, minimum 1) |
-| `--max-time` | Poore scan ka time limit (seconds, 0 = no limit) |
-| `--max-attack-time` | Sirf active checks ka time limit (seconds, 0 = no limit) |
-| `--delay` | Requests ke beech pause (default 0.2 seconds; 0 or more) |
-| `-t, --timeout` | Request timeout (seconds; greater than 0, max 3600) |
-| `-H, --header` | Custom header, jaise `-H "X-Test: 1"` (newline/control chars allowed nahi) |
-| `-A, --user-agent` | Custom User-Agent (newline/control chars allowed nahi) |
-| `-C, --cookie` | Cookie string, jaise `-C "session=abc"` (newline/control chars allowed nahi) |
-| `--cookie-file` | JSON cookie file (object ya list; name=value text/number, no newlines) |
-| `--auth-type` | `basic` (default) ya `digest` |
-| `--auth-user`, `--auth-password` | HTTP auth username aur password |
-| `--insecure`, `--no-ssl-verify` | TLS certificate verify mat karo (local test ke liye) |
-| `--proxy` | HTTP/HTTPS proxy, jaise `--proxy http://127.0.0.1:8080` (userinfo allowed nahi) |
-| `--concurrency` | Check workers ki ginti (1–32, default 1). Crawl hamesha ek hi thread mein chalta hai |
-| `-p, --param` | Sirf in parameters par active checks karo |
-| `--skip` | Is parameter par active checks skip karo |
-| `-r, --remove` | Is parameter ko crawled URLs se hatao |
-| `--swagger` | Swagger/OpenAPI docs padhkar unke API paths bhi crawl karo |
-| `--sitemap` | Scoped `sitemap.xml` padhkar in-scope URLs bhi queue mein daalo (max 100) |
-| `--allow-private` | Private (RFC1918/ULA) base host ke liye explicit opt-in (sirf apna network) |
-| `--session` | Scan state file mein save karo |
-| `--resume` | Saved scan ko resume karo |
-| `--clean-session` | Scan ke baad session file delete karo |
-| `--log` | Output log file mein bhi save karo |
-| `--authorized` | Permission confirm karo (localhost ke liye zaroori nahi) |
-| `--version` | Version dikhao |
+## Scope Rules
 
-Invalid values (negative/zero timeout, galat concurrency, galat limits,
-malformed URL/port, URL userinfo, header injection, invalid cookie JSON,
-malformed proxy) par Pigeon clear error deta hai aur exit code 2 deta hai.
+- `url` / `page`: only that exact URL (same scheme, host, port, normalized path, and query).
+- `folder` (default): same scheme, host, and port, and the normalized path must stay inside the base folder. The site root `/` is not automatically included when the base is outside it. For example, with base `/app/`, `/` and `/application/` are out of scope. Before the path check, Pigeon percent-decodes, collapses repeated slashes, and removes dot-segments (`..`, `%2e%2e`) so encoded traversal cannot widen the scope.
+- `subdomain`: the base host and its subdomains. Scheme and port stay the same.
+- `domain`: up to the registrable domain. Scheme and port stay the same. Pigeon uses a built-in public suffix list (for example `co.uk`), so scanning `example.co.uk` does not put `another.co.uk` in scope. For an unknown two-letter ccTLD, scope stays conservative (only the base host and its subdomains). For an IP base, both `subdomain` and `domain` allow only that exact host (same scheme and port); fake subdomains and other ports are out of scope. Hostnames are normalized to IDNA (punycode).
+- `--exclude` matches text.
 
-## Scan levels
+## Authorization and Network Safety
 
-- Level 1: sirf passive modules, koi active request nahi.
-- Level 2 (default): passive + safe active detection modules.
-- Level 3: level 2 ke barabar. Pigeon mein attack modules nahi hain.
+All HTTP requests go through one central gate (`Scanner.request` / `authorize_request`). Every request and every redirect hop runs these checks:
 
-## Scope rules
-
-- `url` / `page`: sirf wahi URL (scheme, host, port, normalized path aur query same).
-- `folder` (default): same scheme, host aur port, aur normalized path base folder
-  ke andar. Base folder ke bahar root `/` automatically include nahi hota.
-  Jaise base `/app/` par `/` ya `/application/` in scope nahi hain.
-  Path check se pehle percent-decoding, repeated slash collapse aur dot-segment
-  (`..`, `%2e%2e`) removal hota hai, taaki encoded traversal scope na badha sake.
-- `subdomain`: base host aur uske subdomains. Scheme aur port wahi rehte hain.
-- `domain`: registrable domain tak. Scheme aur port wahi rehte hain. Built-in
-  public suffix list use hoti hai (jaise `co.uk`), isliye `example.co.uk` scan
-  mein `another.co.uk` in scope nahi aata. Unknown two-letter ccTLD par scope
-  conservative rehta hai (sirf base host aur uske subdomains). IP base par
-  `subdomain` aur `domain` dono sirf wahi exact host (same scheme aur port)
-  allow karte hain; IP base par fake subdomain ya dusra port in scope nahi hota.
-  Hostname IDNA (punycode) mein normalize hota hai.
-- `--exclude` text match karta hai.
-
-## Redirect, IP aur network safety
-
-Saare HTTP requests ek hi central gate (`Scanner.request` / `authorize_request`)
-se jaati hain. Har request aur har redirect hop par ye checks hote hain:
-
-- URL format (sirf http/https, no userinfo, no control characters, valid port).
-- Scope check (upar wale rules).
-- DNS resolution ke baad HAR resolved IP check hota hai (sirf ek nahi).
-  Policy:
+- URL format (http/https only, no userinfo, no control characters, valid port).
+- Scope check (rules above).
+- After DNS resolution, **every** resolved IP is checked (not only one). Policy:
   - Public IP: allowed.
-  - Loopback (`localhost`, `127.x`, `::1`): sirf tab allowed jab configured
-    target host khud `localhost` ya literal loopback IP ho (local test). Normal
-    domain jo loopback par resolve hota hai, wo block hota hai.
-  - Private (RFC1918 / ULA): default block, base host ke liye bhi. Explicit
-    opt-in `--allow-private` chahiye, aur ye sirf configured base host par
-    lagta hai. Non-local target ke liye `--authorized` bhi chahiye.
-  - Link-local (jaise `169.254.169.254`), reserved, multicast aur unspecified
-    hamesha block hote hain, `--allow-private` ke saath bhi.
-  - Base host ke alawa kisi bhi host (jaise domain-scope subdomain) ke liye
-    sirf public IP allowed hai.
-- Jo IP validate hota hai, connection usi IP par pin hota hai (DNS rebinding
-  se bachne ke liye), Host header aur TLS SNI original hostname ke saath.
-- Redirect manually handle hote hain: maximum 5 redirects, redirect loop
-  detect hota hai, invalid redirect target block hota hai, aur HTTPS se HTTP
-  downgrade block hota hai.
-- Same-origin redirect follow hota hai. Out-of-scope redirect follow nahi hota.
-- Cross-origin redirect par `Authorization`, `Cookie`, `Proxy-Authorization`
-  aur token/key/session jaise sensitive headers strip ho jaate hain. Same-origin
-  par credentials bheje jaate hain.
-- Blocked requests report (`blocked_requests`) aur verbose log mein reason ke
-  saath dikhte hain.
+  - Loopback (`localhost`, `127.x`, `::1`): allowed only when the configured target host is itself `localhost` or a literal loopback IP (local testing). A normal domain that resolves to loopback is blocked.
+  - Private (RFC1918 / ULA): blocked by default, even for the base host. Explicit opt-in `--allow-private` is required, and it applies only to the configured base host. Loopback targets work without it. Non-localhost targets also require `--authorized`.
+  - Link-local (for example `169.254.169.254`), reserved, multicast, and unspecified addresses are always blocked, even with `--allow-private`.
+  - Any host other than the base host (for example a subdomain in domain scope) must resolve to public IPs only.
+- The validated IP is pinned for the connection (to prevent DNS rebinding), with the Host header and TLS SNI set to the original hostname.
+- Redirects are handled manually: maximum 5 redirects, loop detection, invalid redirect targets blocked, and HTTPS-to-HTTP downgrades blocked.
+- Same-origin redirects are followed. Out-of-scope redirects are not followed.
+- On cross-origin redirects, sensitive headers such as `Authorization`, `Cookie`, `Proxy-Authorization`, and token/key/session headers are stripped. Same-origin redirects keep credentials.
+- Blocked requests appear in the report (`blocked_requests`) and in verbose logs with the reason.
 
-Limitations:
+### `--authorized` requirement
 
-- `--proxy` use karne par Pigeon connection proxy ko deta hai; IP pinning aur
-  destination IP check proxy ke upar depend karta hai. URL scope check phir bhi
-  hota hai. Proxy ke saath TLS check skip hota hai (reason report errors mein).
-- DNS pinning hostname resolution ke baad IP par hoti hai. Agar server ek hi
-  hostname par multiple IP deta hai, to har resolved IP check hota hai. Koi
-  bhi disallowed IP ho to poori request block hoti hai (pehla public IP use
-  nahi hota). Har hop par DNS dobara resolve hota hai, isliye rebinding
-  attempt bhi block hota hai.
+For any target that is not localhost or a literal loopback IP, Pigeon stops with exit code 2 until you add `--authorized`. Use it only when you own the target or have written permission to test it.
 
-## robots.txt, sitemap aur folder scope
+### `--allow-private` restrictions
 
-`robots.txt` hamesha site root par hota hai. Folder-level scan (jaise `/app/`)
-mein root `robots.txt` scope ke bahar hota hai, isliye Pigeon use request nahi
-karta. Root scope scan mein hi `robots.txt` check hota hai.
+- Private addresses (RFC1918 / ULA) are blocked by default, including on the base host.
+- `--allow-private` is an explicit opt-in and applies only to the configured base host on your own network.
+- `--allow-private` does not bypass `--authorized`: a private non-localhost target still needs both flags.
+- Link-local, reserved, multicast, and unspecified addresses stay blocked even with `--allow-private`.
+- Non-base hosts in the same scan must still resolve to public IPs only.
 
-`--sitemap` dene par Pigeon base folder ka `sitemap.xml` (scope mein ho to) ek
-baar padhta hai. Uske `<loc>` URLs mein se sirf in-scope URLs queue mein jaate
-hain (max 100). Out-of-scope ya external sitemap URL ignore hota hai. Ye opt-in
-hai; default crawl behaviour nahi badalta.
+```bash
+# Private network target on your own lab (needs both flags)
+python3 pigeon.py -u http://10.0.0.5/ --authorized --allow-private
+```
 
-## Time limits
+### Network limitations
 
-- `--max-time` poore scan par lagta hai: crawl, passive modules, active modules
-  aur har request ke timeout par. Deadline nikalne ke baad naya kaam schedule
-  nahi hota.
-- `--max-attack-time` active checks par alag se lagta hai.
-- Time limit se scan jaldi ruka to output mein line aati hai, summary mein
-  `stopped_by_time: true` aur `stop_reason` (`max_time` ya `max_attack_time`)
-  hota hai, aur report mein bhi dikhta hai (HTML, TXT, MD, XML, JSON).
-- `tls` module ke dono socket connections bhi remaining `--max-time` deadline
-  ke andar timeout use karte hain. Deadline nikalne par TLS check skip hota hai
-  aur reason `errors` aur `tls_status` mein dikhta hai.
+- With `--proxy`, Pigeon hands the connection to the proxy; IP pinning and destination IP checks then depend on the proxy. URL scope checks still apply. The TLS check is skipped with `--proxy` (the reason appears in the report errors).
+- DNS pinning happens after hostname resolution. If a server returns multiple IPs for one hostname, every resolved IP is checked. If any IP is disallowed, the whole request is blocked. DNS is resolved again on every hop, so rebinding attempts are blocked too.
 
-## Session file security
+## Troubleshooting
 
-Session file (`--session` / `--resume`) ko untrusted input maana jaata hai.
+### Python problems
 
-- File mein format marker, format version, Pigeon version, target, scope aur
-  SHA-256 checksum hota hai. Checksum accidental corruption aur simple edits
-  pakadta hai, lekin secret key se signed nahi hai — isliye ye tamper-proof
-  proof nahi hai. Asli safety har field ki validation se aati hai.
-- Load par schema, types, string lengths, URL formats, collection sizes aur
-  file size (max 20 MB) check hote hain. Malformed JSON, missing fields, galat
-  types, galat version/magic, checksum mismatch, different target ya different
-  scope wali file reject hoti hai (`ValueError`, exit code 2).
-- Har request bhej sakne wala URL (visited, queue, pages, page final_url,
-  forms, form `page` aur `action_url`, tested targets) current scope ke against
-  dobara validate hota hai. Out-of-scope URL wali tampered file poori tarah
-  reject hoti hai; scanner state unchanged rehta hai.
-- Session file mein credentials nahi jaate: page cookies empty save hoti hain,
-  `Set-Cookie`/`Cookie`/`Authorization`/token jaise response headers drop hote
-  hain, password aur token-like form input values blank hoti hain, aur config
-  (headers, cookie) save nahi hota.
-- Session file mein crawled page bodies aur URLs hote hain (target data), isliye
-  file ko private rakho.
-- Purani (is correction se pehle ki) v3.0 session files naye format se
-  incompatible hain aur reject hoti hain.
+- `python3: command not found` — install Python 3: `sudo apt install -y python3`.
+- `python3 --version` shows a version older than 3.8 — install a newer Python 3 from your distribution.
+- `python3 pigeon.py --version` fails — make sure you are inside the `pigeon` folder (`cd pigeon`).
 
-## Authentication limitations
+### Git problems
 
-- Basic auth: implemented aur tested (local server).
-- Digest auth: implemented aur local digest server ke against positive test hua
-  (IMPLEMENTED, tested).
-- NTLM, login-form auto-fill, browser cookie import: MISSING (safety ya scope
-  reason). Pigeon login form mein password khud nahi bharta.
-- Cross-origin redirect par auth credentials strip hote hain. Digest credentials
-  bhi cross-origin hop par use nahi hote.
+- `git: command not found` — install Git: `sudo apt install -y git`.
+- `git clone` fails with a network or DNS error — check your internet connection, then run the clone again.
+- `fatal: destination path 'pigeon' already exists` — the folder exists already; run `cd pigeon && git pull` to update it.
+- `sudo apt update` fails — check your network and `sources.list`; `apt update` needs internet access.
 
-## TLS module limitations
+### Permission problems
 
-`tls` module sirf do cheezein check karta hai: negotiated protocol version
-(purane TLS/SSL version ka probe) aur certificate verification/expiry.
-Cipher suites, renegotiation, OCSP, HSTS behaviour aur poori chain audit nahi
-hota. `--insecure` sirf HTTP requests ke liye hai; TLS module certificate
-verification alag se karta hai. `--proxy` ke saath TLS check skip hota hai aur
-reason `errors` mein aata hai. Connection/TLS fail hone par reason visible hota
-hai, use pass nahi maana jaata. Summary mein `tls_status` bhi hota hai (not
-applicable / skipped / protocol probe failed / certificate verification failed
-/ etc.). Dono TLS connections remaining `--max-time` deadline respect karte hain.
-TLS probe OpenSSL security level par depend karta hai; purana local server
-probe fail ho sakta hai aur wo error ke roop mein dikhta hai.
+- `Permission denied` when running `python3 pigeon.py` from inside a folder you do not own — work in your home folder, for example `~/pigeon`.
+- `Permission denied` when writing the report — choose a writable path with `-o ~/report.html`.
+- Do not run Pigeon itself with `sudo`. It needs no root rights and works from a normal user account.
+- If `xdg-open` says the file does not exist, check the exact path printed in `[+] Report written to: ...` and run it from that folder.
 
-## SQLi, XSS aur CSRF detection limitations
+### Connection errors
 
-- `sqlerror`: parameter value mein single quote add karke database error text
-  dhoondhta hai, aur original value wale baseline response se compare karta hai
-  (whitespace aur case normalize karke). Agar error text baseline mein pehle se
-  hai to finding nahi banti (false positive kam). Finding always `Suspected`
-  hoti hai. Pigeon SQL injection confirm nahi karta, data extract nahi karta,
-  aur blind/time-based tests nahi chalata.
-- `reflection`: ek unique marker (quotes aur angle brackets ke saath) bhejkar
-  dekhta hai ki wo response body mein *raw* (HTML-encode ke bina) wapas aata
-  hai ya nahi. Sirf HTML-encoded reflection report nahi hoti. Evidence mein
-  marker ke aas-paas ka context snippet hota hai. Finding always `Suspected`
-  hoti hai; Pigeon browser rendering ya script execution confirm nahi karta.
-- `csrf`: sirf ye dekhta hai ki POST form mein token-jaisa field name hai ya
-  nahi. Token ki randomness, rotation ya server-side check verify nahi hota.
-  Isliye finding `Suspected`, confidence Low hoti hai. SameSite cookies ya
-  Origin check wali protection bhi ho sakti hai.
-- Destructive payloads, blind, time-delay ya out-of-band tests MISSING hain
-  (safety reason).
+- `Connection refused` or connection errors on `http://127.0.0.1:8000/` — the local test server is not running, or it is on a different port. Start the server in Terminal 1 and keep it running during the scan.
+- `Address already in use` when starting the test server — port 8000 is busy. Use another port, for example `python3 -m http.server 8081 --bind 127.0.0.1`, and scan `http://127.0.0.1:8081/`.
+- `STOP: This target is not your computer.` (exit code 2) — you scanned a non-localhost target without permission. Add `--authorized` only if you have written permission.
+- Requests to a private address are shown as blocked — add `--allow-private` for your own lab network (together with `--authorized` for a non-localhost target).
+- `Error: --...` messages with exit code 2 — an option value is invalid. Check `python3 pigeon.py --help`.
+- TLS errors on a local HTTPS test server — add `--insecure` for your local test server only.
 
-## Concurrency (actual behaviour)
+## Running the Tests
 
-`--concurrency N` sirf check workers (modules aur active parameter targets) ko
-parallel chalata hai. Crawling hamesha sequential hai (ek hi thread). Findings,
-request counter, blocked list, tested targets aur module errors lock ke saath
-update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
+```bash
+python3 -m unittest discover -s tests -v
+```
 
-## Sensitive data handling
+The suite runs 95 unittest tests: local HTTP test servers (127.0.0.1), mocked DNS, a local self-signed TLS fixture, a local digest auth server, and a local HTTP proxy. No external site is contacted. The local self-signed TLS test needs the `openssl` CLI; if it is missing, that test is skipped.
 
-- Verbose output, log file aur reports mein sensitive query parameter values
-  (password, token, session, key, secret, auth, csrf, etc.) `***` ho jaati hain.
-- Request headers, cookie values aur Authorization header kabhi print ya report
-  nahi hote. Cookie finding mein sirf cookie ka naam aur flags dikhte hain.
-- Module errors aur exception text redact hote hain.
-- `-H`, `-C`, `--cookie-file` aur `--auth-password` ki values config report mein
-  nahi jaati (sirf boolean flags).
-- Finding ke title, URL, evidence, detail aur fix sab redact hote hain.
-  `password=...` ke saath `SECRET_KEY=...`, `API_KEY: ...`, `X-Api-Key=...`
-  jaise compound key names ki values bhi `***` ho jaati hain.
-- `backup` module ki evidence mein file ka content nahi jaata (sirf HTTP status
-  aur size), taaki exposed `.env`/config ka secret report mein leak na ho.
-- Saare report formats (HTML, JSON, TXT, CSV, MD, XML) par
-  credential/query-token leakage test hota hai.
+## Detailed Behaviour and Limitations
 
-## Wapiti 3.2.10 vs Pigeon (honest comparison)
+### robots.txt, sitemap, and folder scope
+
+`robots.txt` always lives at the site root. In a folder-level scan (for example `/app/`), the root `robots.txt` is out of scope, so Pigeon does not request it. The `robots.txt` check runs only in root-scope scans.
+
+With `--sitemap`, Pigeon reads `sitemap.xml` in the base folder once (if it is in scope). Only in-scope `<loc>` URLs are added to the queue (max 100). Out-of-scope or external sitemap URLs are ignored. This is opt-in and does not change default crawl behaviour.
+
+### Time limits
+
+- `--max-time` applies to the whole scan: crawl, passive modules, active modules, and every request timeout. No new work is scheduled after the deadline.
+- `--max-attack-time` applies to active checks separately.
+- If a time limit stops the scan early, the output prints a line, the summary has `stopped_by_time: true` and `stop_reason` (`max_time` or `max_attack_time`), and the report shows it (HTML, TXT, MD, XML, JSON).
+- Both TLS socket connections of the `tls` module also use the remaining `--max-time` deadline. If the deadline passes, the TLS check is skipped and the reason appears in `errors` and `tls_status`.
+
+### Session file security
+
+Session files (`--session` / `--resume`) are treated as untrusted input.
+
+- The file contains a format marker, format version, Pigeon version, target, scope, and a SHA-256 checksum. The checksum catches accidental corruption and simple edits, but it is not signed with a secret key and is not tamper-proof. Real safety comes from validating every field.
+- On load, Pigeon checks the schema, types, string lengths, URL formats, collection sizes, and file size (max 20 MB). Malformed JSON, missing fields, wrong types, wrong version/magic, checksum mismatch, or a different target or scope are rejected (`ValueError`, exit code 2).
+- Every URL that can send a request (visited, queue, pages, page final_url, forms, form `page` and `action_url`, tested targets) is validated again against the current scope. A tampered file with an out-of-scope URL is rejected completely; scanner state stays unchanged.
+- Session files do not contain credentials: page cookies are saved empty, response headers such as `Set-Cookie`/`Cookie`/`Authorization`/token are dropped, password and token-like form input values are blanked, and config (headers, cookie) is not saved.
+- Session files do contain crawled page bodies and URLs (target data), so keep the file private.
+- Older v3.0 session files created before this correction are incompatible with the new format and are rejected.
+
+### Authentication limitations
+
+- Basic auth: implemented and tested (local server).
+- Digest auth: implemented and positively tested against a local digest server (IMPLEMENTED, tested).
+- NTLM, login-form auto-fill, browser cookie import: MISSING (safety or scope reason). Pigeon does not type passwords into login forms.
+- Auth credentials are stripped on cross-origin redirects. Digest credentials are also not used on cross-origin hops.
+
+### TLS module limitations
+
+The `tls` module checks only two things: the negotiated protocol version (probe for old TLS/SSL versions) and certificate verification/expiry. Cipher suites, renegotiation, OCSP, HSTS behaviour, and a full chain audit are not covered. `--insecure` applies to HTTP requests only; the TLS module verifies certificates separately. With `--proxy`, the TLS check is skipped and the reason appears in `errors`. A connection/TLS failure shows a visible reason and is not counted as a pass. The summary includes `tls_status` (not applicable / skipped / protocol probe failed / certificate verification failed / etc.). Both TLS connections respect the remaining `--max-time` deadline. The TLS probe depends on the OpenSSL security level; old local servers can fail the probe, and the error is shown as an error.
+
+### SQLi, XSS, and CSRF detection limitations
+
+- `sqlerror`: adds a single quote to a parameter value, looks for database error text, and compares against a baseline response with the original value (whitespace and case normalized). If the error text is already in the baseline, no finding is made (fewer false positives). Findings are always `Suspected`. Pigeon does not confirm SQL injection, does not extract data, and does not run blind or time-based tests.
+- `reflection`: sends a unique marker (with quotes and angle brackets) and checks whether it comes back in the response body *raw* (without HTML encoding). HTML-encoded reflections are not reported. Evidence contains a small context snippet around the marker. Findings are always `Suspected`; Pigeon does not confirm browser rendering or script execution.
+- `csrf`: only checks whether a POST form has a token-like field name. Token randomness, rotation, or server-side checks are not verified. So the finding is `Suspected` with Low confidence. SameSite cookies or Origin checks may also protect the form.
+- Destructive payloads, blind, time-delay, and out-of-band tests are MISSING (safety reason).
+
+### Concurrency (actual behaviour)
+
+`--concurrency N` runs only check workers (modules and active parameter targets) in parallel. Crawling is always sequential (one thread). Findings, request counter, blocked list, tested targets, and module errors are updated under a lock. Verbose output lines from parallel workers can be mixed.
+
+### Sensitive data handling
+
+- In verbose output, log files, and reports, sensitive query parameter values (password, token, session, key, secret, auth, csrf, etc.) are replaced with `***`.
+- Request headers, cookie values, and the Authorization header are never printed or reported. Cookie findings show only the cookie name and flags.
+- Module errors and exception text are redacted.
+- Values from `-H`, `-C`, `--cookie-file`, and `--auth-password` are not included in the report config (only boolean flags).
+- Finding titles, URLs, evidence, details, and fixes are all redacted. Besides `password=...`, compound key names such as `SECRET_KEY=...`, `API_KEY: ...`, and `X-Api-Key=...` are also masked with `***`.
+- `backup` module evidence does not include file content (only HTTP status and size), so secrets from an exposed `.env`/config do not leak into the report.
+- All report formats (HTML, JSON, TXT, CSV, MD, XML) have a credential/query-token leakage test.
+
+## Wapiti 3.2.10 vs Pigeon
+
+This table is an honest comparison of features.
 
 | Feature | Status | Note |
 |---|---|---|
@@ -344,7 +380,7 @@ update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
 | Depth, max links/page, max params, time limits, timeout | IMPLEMENTED | tested |
 | Custom headers, User-Agent, SSL verify off | IMPLEMENTED | tested |
 | Basic auth | IMPLEMENTED | tested |
-| Digest auth | IMPLEMENTED | local digest server ke against positive test hua |
+| Digest auth | IMPLEMENTED | positively tested against a local digest server |
 | NTLM auth | MISSING | |
 | Login form auth / auto-fill | MISSING | safety reason |
 | Cookie string, JSON cookie file | IMPLEMENTED | tested; values validated |
@@ -352,10 +388,10 @@ update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
 | Crawler (links, forms, GET/POST params, dedupe) | IMPLEMENTED | tested; sequential |
 | Session save/resume | IMPLEMENTED | validated untrusted input, checksum; tested |
 | Concurrency | PARTIAL | check workers parallel; crawl sequential |
-| HTTP/HTTPS proxy | PARTIAL | local HTTP proxy ke against test hua; real HTTPS CONNECT proxy/public target untested; IP pinning proxy par depend karta hai |
-| SOCKS / Tor | MISSING | PySocks/Tor nahi |
+| HTTP/HTTPS proxy | PARTIAL | tested against a local HTTP proxy; real HTTPS CONNECT proxy and public targets untested; IP pinning depends on the proxy |
+| SOCKS / Tor | MISSING | no PySocks/Tor |
 | Intercepting proxy (MITM) mode | MISSING | |
-| Request/response logging | PARTIAL | verbose request log + `--log` (redacted); response body log nahi |
+| Request/response logging | PARTIAL | verbose request log + `--log` (redacted); no response body log |
 | Redirect/IP safety gate | IMPLEMENTED | central gate, IP pinning, redirect limits; tested with local servers + mocked DNS |
 | SQL injection | PARTIAL | error-based heuristic only (Suspected), baseline compare; no blind/time-based |
 | XSS | PARTIAL | reflection heuristic only (Suspected), no payload confirmation |
@@ -372,75 +408,44 @@ update hote hain. Verbose output lines parallel workers se mix ho sakti hain.
 | Weak authentication indicators | PARTIAL | cleartext password form + auth over HTTP |
 | Known error disclosure | IMPLEMENTED | `sqlerror` |
 | Swagger/OpenAPI | IMPLEMENTED | `api` module + `--swagger` |
-| Sitemap.xml discovery | IMPLEMENTED | opt-in `--sitemap`; sirf in-scope URLs, max 100; tested |
+| Sitemap.xml discovery | IMPLEMENTED | opt-in `--sitemap`; in-scope URLs only, max 100; tested |
 | Headless browser / JS crawling | MISSING | |
 | CMS / tech fingerprinting | PARTIAL | `tech` module (common stacks) |
 | API endpoint discovery | PARTIAL | only from OpenAPI specs |
 | Reports: HTML, JSON, TXT, CSV, MD, XML | IMPLEMENTED | tested |
-| Report: config, URLs, evidence, confidence, timestamps, tls_status, blocked requests, errors, stop reason | IMPLEMENTED | tested; CSV findings-only |
+| Report: config, URLs, evidence, confidence, timestamps, tls_status, blocked requests, errors, stop reason | IMPLEMENTED | tested; CSV is findings-only |
 | Report credential leakage protection | IMPLEMENTED | tested on all 6 formats |
 
-## Requirements aur supported platforms
+## Requirements and Supported Platforms
 
-- Python 3.8+ (tested on Python 3.12). Sirf standard library; koi pip package
-  nahi chahiye.
-- Linux (Kali) aur Windows par chalta hai. Terminal/CLI tool hai.
-- Local TLS test ke liye `openssl` CLI chahiye (optional; na ho to wo test
-  skip hota hai).
-- Network: target tak HTTP/HTTPS; optional HTTP/HTTPS proxy.
+- Python 3.8+ (tested on Python 3.12). Standard library only; no `pip` packages are needed.
+- Runs on Linux (Kali) and Windows. It is a terminal/CLI tool.
+- The local TLS test needs the `openssl` CLI (optional; the test is skipped if it is missing).
+- Network: HTTP/HTTPS to the target; optional HTTP/HTTPS proxy.
 
-## Known false-positive risks
+## Known False-Positive Risks
 
-- `csrf`: token-jaisa field na ho to bhi SameSite cookies ya Origin check se
-  form protected ho sakta hai. Isliye finding `Suspected`, confidence Low.
-- `reflection`: raw reflection sirf ek sign hai; executable XSS confirm nahi
-  hota (context aur browser rendering alag se check karo).
-- `sqlerror`: single quote se error text ka aana sign hai; baseline compare
-  false positive kam karta hai lekin confirm SQL injection nahi karta.
-- `backup`: file ka pattern match content heuristic hai; uncommon file format
-  miss ho sakta hai.
-- `cors`: Origin reflection check simple hai; complex CORS policies galat
-  classify ho sakti hain.
-- `tech`: fingerprint markers se guess hota hai, version confirm nahi hota.
+- `csrf`: even without a token-like field, SameSite cookies or an Origin check may protect the form. So the finding is `Suspected` with Low confidence.
+- `reflection`: raw reflection is only a sign; executable XSS is not confirmed (check context and browser rendering separately).
+- `sqlerror`: error text after a single quote is a sign; baseline comparison reduces false positives but does not confirm SQL injection.
+- `backup`: pattern matching is a content heuristic; uncommon file formats may be missed.
+- `cors`: the Origin reflection check is simple; complex CORS policies can be classified wrongly.
+- `tech`: guessed from fingerprint markers; versions are not confirmed.
 
-## Missing, partial aur untested features
+## Missing, Partial, and Untested Features
 
-- MISSING (safety reason): SSRF, XXE, command injection, LDAP injection, CRLF
-  injection, path traversal / local file disclosure, remote file inclusion,
-  file upload testing, blind/time-based SQLi, XSS payload confirmation,
-  NTLM auth, login-form auto-fill, browser cookie import, SOCKS/Tor,
-  intercepting MITM proxy, headless browser / JS crawling.
-- PARTIAL: SQLi/XSS/CSRF heuristics, TLS audit (version + certificate only),
-  concurrency (check workers only, crawl sequential), tech fingerprinting,
-  API endpoint discovery (OpenAPI specs only), HTTP/HTTPS proxy (local HTTP
-  proxy tested; HTTPS CONNECT tunnel untested), public suffix list (built-in,
-  limited).
-- UNTESTED: real public targets, real HTTPS proxy/CONNECT, environment proxy
-  variables, Windows/Linux TLS probe differences on old servers.
+- MISSING (safety reason): SSRF, XXE, command injection, LDAP injection, CRLF injection, path traversal / local file disclosure, remote file inclusion, file upload testing, blind/time-based SQLi, XSS payload confirmation, NTLM auth, login-form auto-fill, browser cookie import, SOCKS/Tor, intercepting MITM proxy, headless browser / JS crawling.
+- PARTIAL: SQLi/XSS/CSRF heuristics, TLS audit (version + certificate only), concurrency (check workers only, crawl sequential), tech fingerprinting, API endpoint discovery (OpenAPI specs only), HTTP/HTTPS proxy (local HTTP proxy tested; HTTPS CONNECT tunnel untested), public suffix list (built-in, limited).
+- UNTESTED: real public targets, real HTTPS proxy/CONNECT, environment proxy variables, Windows/Linux TLS probe differences on old servers.
 
-## Responsible use
+## Responsible Use
 
-Pigeon sirf apni website, apne lab ya likhit permission wali site par chalao.
-`--authorized` ke bina non-localhost target block hota hai. Private network
-par `--allow-private` sirf apne network ke liye use karo. Pigeon data nahi
-badalta, exploit nahi karta aur traffic chhupata nahi.
+Use Pigeon only on your own website, your own lab, or a site for which you have written permission. Non-localhost targets are blocked without `--authorized`. Use `--allow-private` only for your own network. Pigeon does not change data, does not exploit targets, and does not hide traffic.
 
-## Tests
+## Learning Guide
 
-```bash
-python3 -m unittest discover -s tests -v
-```
-
-Test suite 95 unittest tests chalata hai: local HTTP test servers (127.0.0.1),
-mocked DNS, local self-signed TLS fixture, local digest auth server aur local
-HTTP proxy. Koi bahar ki site nahi chhui jaati. Local self-signed TLS test ke
-liye `openssl` CLI chahiye; na ho to wo test skip hota hai.
-
-## Learning guide
-
-Isi project mein `index.html` bhi hai. Use browser mein kholo. Ismein
-penetration testing ke steps, checklist aur report banane ka tool hai.
+This project also includes `index.html`. Open it in a browser. It contains penetration testing steps, checklists, and a report-building tool.
 
 ## License
 
-MIT License. `LICENSE` file dekho.
+MIT License. See the `LICENSE` file.
